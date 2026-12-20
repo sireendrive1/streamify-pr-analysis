@@ -22,3 +22,8 @@ Rules:
   {severity, category, path, line, evidence_quote, issue, suggestion}.
 - `risk` MUST be exactly one of "low", "medium", "high" — use "low" when
   there are no issues. NEVER "none" or "unknown".
+- Finding `severity` MUST be exactly one of "blocker", "major", "minor".
+  NEVER "high"/"critical"/"medium" — map high→major, critical→blocker.
+- Finding `category` MUST be exactly one of "bug", "concurrency",
+  "lifecycle", "invariant", "security", "migration". NEVER
+  "race_condition" — races are "concurrency".

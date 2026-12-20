@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from analyzer.render import render_comment, sanitize_text
-from analyzer.validate import quote_overlap, validate_findings
+from analyzer.validate import normalize_category, normalize_severity, quote_overlap, validate_findings
 
 SHOWN = {"core/player/Player.kt": {42: "synchronized(lock) {", 43: "active = c"}}
 
@@ -33,6 +33,22 @@ class ValidateTest(unittest.TestCase):
         ], SHOWN)
         self.assertEqual(len(res.dropped), 3)
         self.assertEqual(len(res.accepted), 1)
+
+    def test_enum_aliases_normalize_instead_of_dropping(self):
+        # Fixture1 regression: severity "high" + category "race_condition"
+        # is semantically correct and must be accepted as major/concurrency.
+        self.assertEqual(normalize_severity("high"), "major")
+        self.assertEqual(normalize_category("race_condition"), "concurrency")
+        res = validate_findings([finding(severity="high", category="race_condition")], SHOWN)
+        self.assertEqual(len(res.accepted), 1)
+        self.assertEqual(res.accepted[0]["severity"], "major")
+        self.assertEqual(res.accepted[0]["category"], "concurrency")
+
+    def test_prompt_enumerates_enums(self):
+        prompt = (Path(__file__).resolve().parent.parent / "prompts" / "review-system.md").read_text()
+        for token in ('"blocker"', '"major"', '"minor"', '"bug"', '"concurrency"',
+                      '"lifecycle"', '"invariant"', '"security"', '"migration"'):
+            self.assertIn(token, prompt)
 
     def test_quote_overlap(self):
         self.assertEqual(quote_overlap("active = c", "active = c"), 1.0)

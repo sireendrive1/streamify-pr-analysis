@@ -10,7 +10,29 @@ from dataclasses import dataclass
 
 SEVERITIES = {"blocker": 0, "major": 1, "minor": 2}
 CATEGORIES = {"bug", "concurrency", "lifecycle", "invariant", "security", "migration"}
+# Model synonym aliases (fixture1: severity "high" + category
+# "race_condition" dropped a semantically correct finding). Normalize
+# instead of dropping; genuinely unknown values still drop below.
+SEVERITY_ALIASES = {"critical": "blocker", "high": "major", "medium": "minor",
+                    "moderate": "minor", "low": "minor"}
+CATEGORY_ALIASES = {"race_condition": "concurrency", "race": "concurrency",
+                    "data_race": "concurrency", "deadlock": "concurrency",
+                    "schema": "migration", "database": "migration"}
 TOKEN_RE = re.compile(r"[a-z0-9_]+")
+
+
+def _norm_key(value: object) -> str:
+    return re.sub(r"[\s\-]+", "_", str(value or "").strip().lower())
+
+
+def normalize_severity(value: object) -> str:
+    s = _norm_key(value)
+    return SEVERITY_ALIASES.get(s, s)
+
+
+def normalize_category(value: object) -> str:
+    s = _norm_key(value)
+    return CATEGORY_ALIASES.get(s, s)
 
 
 def _tokens(text: str) -> set[str]:
@@ -40,7 +62,11 @@ def validate_findings(
 ) -> ValidationResult:
     accepted: list[dict] = []
     dropped: list[dict] = []
-    for f in findings if isinstance(findings, list) else []:
+    for raw in findings if isinstance(findings, list) else []:
+        f = raw
+        if isinstance(f, dict):
+            f = {**f, "severity": normalize_severity(f.get("severity")),
+                 "category": normalize_category(f.get("category"))}
         reason = None
         if not isinstance(f, dict):
             reason = "finding is not an object"
