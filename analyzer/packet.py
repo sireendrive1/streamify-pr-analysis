@@ -181,17 +181,25 @@ def build_packet(
             continue
         remaining -= est_tokens(f"FILE: {cf.path}\n") + 10 + spent
         included[cf.path] = list(take)
-    for cf in viable:  # pass 2: deep-fill packed files up to the per-file cap
-        if cf.path not in included:
-            continue
-        start = len(included[cf.path])
-        room = max(0, cfg.per_file_line_cap - start)
-        for ln in visible_by_path[cf.path][start:start + room]:
-            cost = line_cost(ln)
-            if cost > remaining:
-                break
-            remaining -= cost
-            included[cf.path].append(ln)
+    # Pass 2: ROUND-ROBIN deep-fill in small chunks. Sequential fill let
+    # P0 files re-starve P1 files (spike 50656369357: pr_digest.py stuck
+    # at its 13-line pass-1 slice while workflows deep-filled).
+    PASS2_CHUNK = 8
+    progressed = True
+    while progressed and remaining > 0:
+        progressed = False
+        for cf in viable:
+            if cf.path not in included or remaining <= 0:
+                continue
+            start = len(included[cf.path])
+            room = max(0, cfg.per_file_line_cap - start)
+            for ln in visible_by_path[cf.path][start:start + min(room, PASS2_CHUNK)]:
+                cost = line_cost(ln)
+                if cost > remaining:
+                    break
+                remaining -= cost
+                included[cf.path].append(ln)
+                progressed = True
 
     for cf in viable:
         if cf.path not in included:

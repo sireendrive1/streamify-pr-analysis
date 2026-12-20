@@ -86,6 +86,21 @@ class PacketTest(unittest.TestCase):
         self.assertIn("scripts/pr_digest.py", packet.shown_lines)
         self.assertGreaterEqual(len(packet.shown_lines["scripts/pr_digest.py"]), 8)
 
+    def test_pass2_round_robin_shares_leftover(self):
+        # Sequential pass-2 would let the P0 workflow consume all leftover
+        # budget; round-robin must let the P1 script grow past pass 1 too.
+        def big_patch(n, ch):
+            lines = "\n".join("+" + ch * 40 for _ in range(n))
+            return f"@@ -0,0 +1,{n} @@\n{lines}\n"
+        files = [
+            cf(".github/workflows/ci.yml", big_patch(200, "x"), additions=200, deletions=0),
+            cf("scripts/pr_digest.py", big_patch(100, "y"), additions=100, deletions=0),
+            cf("docs/guide.md", big_patch(100, "z"), additions=100, deletions=0),
+        ]
+        packet = build_packet(title="t", body=None, files=files, signals={},
+                              config=PacketConfig(budget_tokens=3000))
+        self.assertGreater(len(packet.shown_lines["scripts/pr_digest.py"]), 48)
+
     def test_extract_invariants_filters_sections(self):
         md = "# A\n## Invariants\nkeep\n## Footguns\nkeep2\n## Random\n\ndrop\n"
         out = extract_invariants(md)
