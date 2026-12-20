@@ -1,0 +1,18 @@
+{
+  "pr": {"title": "feat(db): track play count per song", "body": "Bump schema to v29 and add playCount column. Planted-bug fixture: no migration is provided."},
+  "signals": {"files_changed": 2, "additions": 3, "deletions": 1},
+  "system_docs": {
+    "S10": "# S10\n## Invariants\nSchema version bumps require an AutoMigration or a manual Migration and an exported schema update. Destructive fallback is prohibited — user data must survive upgrades.\n## Current truth\nTests must seed every exported schema and assert probe-row preservation.\n"
+  },
+  "base_contents": {},
+  "files": [
+    {
+      "path": "core/data/src/commonMain/kotlin/db/MusicDatabase.kt", "status": "modified", "additions": 1, "deletions": 1,
+      "patch": "@@ -8,2 +8,2 @@\n-    version = 28, exportSchema = true\n+    version = 29, exportSchema = true\n     abstract class MusicDatabase : RoomDatabase()\n"
+    },
+    {
+      "path": "core/data/src/commonMain/kotlin/db/SongEntity.kt", "status": "modified", "additions": 1, "deletions": 0,
+      "patch": "@@ -5,2 +5,3 @@ data class SongEntity(\n     val title: String,\n+    val playCount: Long = 0,\n     val durationMs: Long,\n"
+    }
+  ]
+}

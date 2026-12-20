@@ -43,6 +43,18 @@ on:
         required: true
         default: 400
         type: number
+      mode:
+        description: live = fetch target_repo PR; fixture = planted-bug golden set
+        required: true
+        default: live
+        type: choice
+        options: [live, fixture]
+      fixture_name:
+        description: Fixture to replay when mode=fixture (ground truth in examples/fixtures/)
+        required: true
+        default: concurrency-race
+        type: choice
+        options: [concurrency-race, room-migration, koin-binding, clean-control]
 
 permissions:
   contents: read
@@ -63,6 +75,8 @@ jobs:
       BUDGET_TOKENS: ${{ inputs.budget_tokens }}
       N_PREDICT: ${{ inputs.n_predict }}
       REASONING_BUDGET: ${{ inputs.reasoning_budget }}
+      MODE: ${{ inputs.mode }}
+      FIXTURE_NAME: ${{ inputs.fixture_name }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -100,8 +114,13 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/.cache-llama
         run: .cache-llama/llama-cli --help > spike-help.txt 2>&1 || true
 
-      - name: Build Review Packet (read-only API)
-        run: python3 -m analyzer.cli --repo "$TARGET_REPO" --pr "$PR_NUMBER" --out-dir out --budget-tokens "$BUDGET_TOKENS"
+      - name: Build Review Packet (live API or fixture)
+        run: |
+          if [ "$MODE" = "fixture" ]; then
+            python3 -m analyzer.cli --fixture "examples/fixtures/$FIXTURE_NAME.json" --out-dir out --budget-tokens "$BUDGET_TOKENS"
+          else
+            python3 -m analyzer.cli --repo "$TARGET_REPO" --pr "$PR_NUMBER" --out-dir out --budget-tokens "$BUDGET_TOKENS"
+          fi
 
       - name: Run spike inference (env-scrubbed, artifact only)
         run: >-

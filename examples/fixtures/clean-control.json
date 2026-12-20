@@ -1,0 +1,16 @@
+{
+  "pr": {"title": "fix(player): priority-guard surface attach under lock", "body": "Correct version of the concurrency fixture: lock held, priority updated atomically with the swap. Expected: no findings."},
+  "signals": {"files_changed": 1, "additions": 5, "deletions": 1},
+  "system_docs": {
+    "S06": "# S06\n## Concurrency\nSurface attach/detach must hold the player lock; owner priority must be updated atomically with the surface swap.\n"
+  },
+  "base_contents": {
+    "core/player/Player.kt": "class Player {\n    @Volatile var activeSurface: Surface? = null\n    var currentPriority: Int = 0\n    fun attach(owner: Owner, surface: Surface) {\n        activeSurface = surface\n    }\n}\n"
+  },
+  "files": [
+    {
+      "path": "core/player/Player.kt", "status": "modified", "additions": 5, "deletions": 1,
+      "patch": "@@ -4,3 +4,8 @@ fun attach(owner: Owner, surface: Surface)\n     fun attach(owner: Owner, surface: Surface) {\n-        activeSurface = surface\n+        synchronized(lock) {\n+            if (owner.priority >= currentPriority) {\n+                currentPriority = owner.priority\n+                activeSurface = surface\n+            }\n+        }\n     }\n"
+    }
+  ]
+}

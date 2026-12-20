@@ -1,0 +1,14 @@
+{
+  "pr": {"title": "feat(di): add SessionPlayer factory", "body": "Wire SessionPlayer into the player module. Planted-bug fixture: service-locator lookup instead of a declared binding."},
+  "signals": {"files_changed": 1, "additions": 1, "deletions": 0, "note": "check_service_locator.py pins getKoin().get sites; new sites need injection or a baseline bump with rationale."},
+  "system_docs": {
+    "S23": "# S23\n## Invariants\nKoin service-locator sites (getKoin().get) bypass constructor-closure verification and are pinned by check_service_locator.py. New sites require constructor injection or an explicit baseline bump.\n"
+  },
+  "base_contents": {},
+  "files": [
+    {
+      "path": "composeApp/src/commonMain/kotlin/di/PlayerModule.kt", "status": "modified", "additions": 1, "deletions": 0,
+      "patch": "@@ -10,3 +10,4 @@ val playerModule = module {\n val playerModule = module {\n+    factory { SessionPlayer(getKoin().get<TokenVault>()) }\n     factory { PlayerRepository() }\n }\n"
+    }
+  ]
+}
