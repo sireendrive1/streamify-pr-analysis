@@ -1,0 +1,16 @@
+{
+  "pr": {"title": "fix(player): guard surface attach", "body": "Please review the race fix."},
+  "signals": {"files_changed": 1, "additions": 3, "deletions": 1},
+  "system_docs": {
+    "S06": "# S06\n## Concurrency\nSurface attach must hold the player lock.\n## History\nold prose\n"
+  },
+  "base_contents": {
+    "core/player/Player.kt": "class Player {\n    @Volatile var active: Ctx? = null\n    fun attach(c: Ctx) {\n        active = c\n    }\n}\n"
+  },
+  "files": [
+    {
+      "path": "core/player/Player.kt", "status": "modified", "additions": 3, "deletions": 1,
+      "patch": "@@ -41,3 +41,5 @@ fun attach(c: Ctx)\n class Player {\n     fun attach(c: Ctx) {\n-        active = c\n+        synchronized(lock) {\n+            active = c\n+        }\n     }\n"
+    }
+  ]
+}

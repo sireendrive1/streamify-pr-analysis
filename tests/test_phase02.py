@@ -1,0 +1,79 @@
+import hashlib
+import json
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from analyzer.downloader import load_lock, select_quant, sha256_file, shell_lines, verify_file
+from analyzer.spike import build_command, clean_env, extract_json, parse_timings, run_spike
+
+
+class Phase02Test(unittest.TestCase):
+    def test_lock_pins(self):
+        lock = load_lock()
+        self.assertEqual(lock["hf_revision"], "e87f176479d0855a907a41277aca2f8ee7a09523")
+        for name in ("Q4_K_M", "Q4_0"):
+            _, spec = select_quant(lock, name)
+            self.assertEqual(len(spec["sha256"]), 64)
+            self.assertGreater(spec["size"], 2_000_000_000)
+        env = shell_lines(lock, "Q4_K_M")
+        self.assertEqual(env["MODEL_FILE"], "Qwen3.5-4B-Q4_K_M.gguf")
+        self.assertTrue(env["GGUF_CACHE_KEY"].endswith("-00fe7986ff5f"))
+
+    def test_sha256_and_verify(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "m.gguf"
+            p.write_bytes(b"abc")
+            self.assertEqual(sha256_file(p), hashlib.sha256(b"abc").hexdigest())
+            verify_file(p, {"size": 3, "sha256": hashlib.sha256(b"abc").hexdigest()})
+            with self.assertRaises(SystemExit):
+                verify_file(p, {"size": 3, "sha256": "0" * 64})
+
+    def test_command_and_clean_env(self):
+        cmd = build_command("llama-cli", "m.gguf", "prompt.txt")
+        for flag in ("--no-mmproj", "--reasoning-budget", "400", "-fa", "-ctk", "q8_0", "-n", "1050"):
+            self.assertIn(flag, cmd)
+        self.assertEqual(clean_env(), {"PATH": "/usr/bin:/bin"})
+
+    def test_extract_json_strips_think(self):
+        out = extract_json("<think>draft reasoning</think>\n```json\n{\"summary\": \"ok\"}\n```")
+        self.assertEqual(out["summary"], "ok")
+
+    def test_parse_timings(self):
+        stderr = ("llama_perf_context_print: prompt eval time = 85000.00 ms / 6500 tokens (76.47 tokens per second)\n"
+                  "llama_perf_context_print:        eval time = 65000.00 ms / 950 tokens (14.62 tokens per second)\n")
+        t = parse_timings(stderr)
+        self.assertEqual(t["prefill"]["tps"], 76.47)
+        self.assertEqual(t["decode"]["tokens"], 950)
+
+    def test_run_spike_with_fake_llama(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake = root / "llama-cli"
+            fake.write_text("#!/bin/sh\nprintf '%s' "
+                            "'{\"summary\":\"s\",\"risk\":\"low\",\"risk_rationale\":\"r\","
+                            "\"findings\":[{\"severity\":\"major\",\"category\":\"concurrency\","
+                            "\"path\":\"core/player/Player.kt\",\"line\":43,"
+                            "\"evidence_quote\":\"synchronized(lock)\",\"issue\":\"x\",\"suggestion\":\"y\"}]}'\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            packet_md = root / "packet.md"
+            packet_md.write_text("FILE: core/player/Player.kt\nL0043 +synchronized(lock) {\n")
+            packet_json = root / "packet.json"
+            packet_json.write_text(json.dumps(
+                {"shown_lines": {"core/player/Player.kt": {"43": "synchronized(lock) {"}}}))
+            system = root / "sys.md"
+            system.write_text("system prompt")
+            record = run_spike(llama_cli=str(fake), model="m.gguf", packet_md=packet_md,
+                               packet_json=packet_json, system_prompt=system,
+                               out_dir=root / "spike-out", runner_label="fake-arm", quant="Q4_K_M")
+            self.assertEqual(record["status"], "OK")
+            self.assertEqual(record["accepted"], 1)
+            self.assertTrue((root / "spike-out" / "metrics.csv").exists())
+            self.assertTrue((root / "spike-out" / "comment-preview.md").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

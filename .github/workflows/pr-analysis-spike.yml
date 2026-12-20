@@ -1,0 +1,104 @@
+# Phase-0 spike runner (RFC-011 § Rollout). Restore-only caches, artifact
+# output only — this workflow NEVER posts a comment and holds no write
+# token for the target repo. Compare runs by the metrics.csv + JSON in the
+# uploaded artifact.
+name: PR Analysis Spike
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: Repo whose PR to analyze (public read-only fetch)
+        required: true
+        default: meraxes89/streamify-apk
+        type: string
+      pr_number:
+        description: PR number to replay
+        required: true
+        type: number
+      runner:
+        description: Runner label (A/B axis)
+        required: true
+        default: ubuntu-24.04-arm
+        type: choice
+        options: [ubuntu-24.04-arm, ubuntu-latest]
+      quant:
+        description: GGUF quant (A/B axis)
+        required: true
+        default: Q4_K_M
+        type: choice
+        options: [Q4_K_M, Q4_0]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-analysis-${{ inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  spike:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 8
+    env:
+      QUANT_INPUT: ${{ inputs.quant }}
+      TARGET_REPO: ${{ inputs.target_repo }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      RUNNER_LABEL: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - id: arch
+        run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
+
+      - name: Select pinned model from lock
+        run: python3 -m analyzer.downloader shell --quant "${QUANT_INPUT:-Q4_K_M}" >> "$GITHUB_ENV"
+
+      - name: Restore GGUF cache (restore-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: models
+          key: ${{ env.GGUF_CACHE_KEY }}
+
+      - name: Restore llama.cpp cache (restore-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache-llama
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v1
+
+      - name: Fail fast on cache miss (run Cache Warm first)
+        run: |
+          test -f "models/$MODEL_FILE" || { echo "::error::GGUF cache miss — run Cache Warm (Phase 0 spike) first"; exit 1; }
+          test -x .cache-llama/llama-cli || { echo "::error::llama-cli cache miss for this arch — run Cache Warm first"; exit 1; }
+
+      - name: Verify GGUF hash
+        run: python3 -m analyzer.downloader verify --quant "${QUANT_INPUT:-Q4_K_M}"
+
+      - name: Capture llama-cli --help (flag verification for the spike log)
+        run: .cache-llama/llama-cli --help > spike-help.txt 2>&1 || true
+
+      - name: Build Review Packet (read-only API)
+        run: python3 -m analyzer.cli --repo "$TARGET_REPO" --pr "$PR_NUMBER" --out-dir out
+
+      - name: Run spike inference (env-scrubbed, artifact only)
+        run: >-
+          python3 -m analyzer.spike
+          --llama-cli .cache-llama/llama-cli
+          --model "models/$MODEL_FILE"
+          --packet-md out/packet.md --packet-json out/packet.json
+          --out-dir spike-out
+          --runner-label "$RUNNER_LABEL" --quant "$MODEL_QUANT"
+
+      - name: Upload spike artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike-pr${{ inputs.pr_number }}-${{ inputs.quant }}-${{ inputs.runner }}
+          path: |
+            spike-out/**
+            spike-help.txt
+            out/packet.md
+          retention-days: 7

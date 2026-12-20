@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+out/
+spike-out/
+spike-help.txt
+*.gguf
+models/
+.cache-llama/
+.cache-llama-src/
+.cache-llama-build/
+.env

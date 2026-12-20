@@ -1,0 +1,22 @@
+{
+  "hf_repo": "unsloth/Qwen3.5-4B-GGUF",
+  "hf_revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+  "license": "Apache-2.0",
+  "quants": {
+    "Q4_K_M": {
+      "file": "Qwen3.5-4B-Q4_K_M.gguf",
+      "size": 2740937888,
+      "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+    },
+    "Q4_0": {
+      "file": "Qwen3.5-4B-Q4_0.gguf",
+      "size": 2583221408,
+      "sha256": "4732762be8e07228cea9e652f123434b43eb29f8656555c0681a9bfd1779e318"
+    }
+  },
+  "llamacpp": {
+    "repo": "ggml-org/llama.cpp",
+    "tag": "v1.2.0",
+    "note": "v1.2.0 release carries no prebuilt Ubuntu binaries (verified 2026-12-20); cache-warm.yml compiles llama-cli once from this pinned tag and caches bin/. Spike jobs restore-only."
+  }
+}

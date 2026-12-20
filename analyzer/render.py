@@ -1,0 +1,55 @@
+"""Markdown sanitizer + sticky-comment renderer (RFC-011 output contract)."""
+from __future__ import annotations
+
+import re
+
+MARKER = "<!-- streamify-ai-pr-review:v1 -->"
+MAX_COMMENT_CHARS = 60_000
+
+
+def sanitize_text(text: object) -> str:
+    """Strip HTML/images/URLs and neutralize @mentions in model-supplied text."""
+    s = str(text or "")
+    s = re.sub(r"<!--.*?-->", "", s, flags=re.S)
+    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", s)  # markdown images (tracking pixels)
+    s = re.sub(r"<[^>]+>", "", s)  # raw HTML
+    s = re.sub(r"https?://\S+", "", s)  # external links
+    s = re.sub(r"(?<![\w])@([A-Za-z0-9_-]+)", lambda m: "@\u200b" + m.group(1), s)  # defang mentions
+    s = re.sub(r"\n{3,}", "\n\n", s).strip()
+    return s
+
+
+def render_comment(result: dict, *, dropped_count: int = 0,
+                   model_label: str = "unknown", head_sha: str = "",
+                   fallback_status: str | None = None) -> str:
+    lines = [MARKER, f"<!-- sha:{head_sha} -->", "### AI PR Review (advisory)", ""]
+    if fallback_status:
+        lines.append(f"AI analysis unavailable: `{fallback_status}`. Deterministic digest below applies.")
+        lines.append("")
+        return "\n".join(lines)[:MAX_COMMENT_CHARS]
+    lines.append(f"**Risk:** `{sanitize_text(result.get('risk', '?'))}` — {sanitize_text(result.get('risk_rationale', ''))}")
+    lines.append("")
+    lines.append(sanitize_text(result.get("summary", "")))
+    lines.append("")
+    findings = result.get("findings") or []
+    if findings:
+        lines.append("#### Findings")
+        for f in findings:
+            lines.append(
+                f"- **[{sanitize_text(f.get('severity'))}/{sanitize_text(f.get('category'))}]** "
+                f"`{f.get('path')}:{f.get('line')}` — {sanitize_text(f.get('issue'))} "
+                f"_{sanitize_text(f.get('suggestion'))}_"
+            )
+        lines.append("")
+    else:
+        lines.append("No findings above the bar for this diff.")
+        lines.append("")
+    lines.append(
+        f"_Model `{model_label}` · head `{head_sha[:12]}`"
+        + (f" · {dropped_count} ungrounded finding(s) dropped" if dropped_count else "")
+        + " · advisory only, not a merge gate. React 👍/👎 if useful._"
+    )
+    body = "\n".join(lines)
+    if len(body) > MAX_COMMENT_CHARS:
+        body = body[:MAX_COMMENT_CHARS] + "\n…[truncated]"
+    return body

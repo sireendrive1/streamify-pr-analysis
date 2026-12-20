@@ -1,0 +1,96 @@
+# Phase-0 spike CACHE WRITER (RFC-011 § Cache).
+# Only this workflow saves caches. Analysis jobs restore-only.
+# Scheduled weekly run doubles as the keep-alive (resets 7-day eviction)
+# and refills anything evicted. First run per quant: downloads the pinned
+# GGUF from Hugging Face (single file, SHA-256 verified) and compiles
+# llama-cli once from the pinned llama.cpp tag (v1.2.0 ships no prebuilt
+# Ubuntu binaries), then caches both.
+name: Cache Warm (Phase 0 spike)
+
+on:
+  workflow_dispatch:
+    inputs:
+      quant:
+        description: GGUF quant to warm
+        required: true
+        default: Q4_K_M
+        type: choice
+        options: [Q4_K_M, Q4_0]
+      runner:
+        description: Runner label to warm the llama.cpp binary for
+        required: true
+        default: ubuntu-24.04-arm
+        type: choice
+        options: [ubuntu-24.04-arm, ubuntu-latest]
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-warm
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 30
+    env:
+      QUANT_INPUT: ${{ inputs.quant }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - id: arch
+        run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
+
+      - name: Select pinned model from lock
+        run: python3 -m analyzer.downloader shell --quant "${QUANT_INPUT:-Q4_K_M}" >> "$GITHUB_ENV"
+
+      - id: gguf-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: models
+          key: ${{ env.GGUF_CACHE_KEY }}
+
+      - name: Download + verify GGUF (cache miss only)
+        if: steps.gguf-cache.outputs.cache-hit != 'true'
+        run: python3 -m analyzer.downloader fetch --quant "${QUANT_INPUT:-Q4_K_M}"
+
+      - name: Verify GGUF hash
+        run: python3 -m analyzer.downloader verify --quant "${QUANT_INPUT:-Q4_K_M}"
+
+      - id: llama-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache-llama
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v1
+
+      - name: Build llama-cli from pinned tag (cache miss only)
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch v1.2.0 https://github.com/ggml-org/llama.cpp .cache-llama-src
+          cmake -S .cache-llama-src -B .cache-llama-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build .cache-llama-build -j 4 --target llama-cli
+          mkdir -p .cache-llama
+          cp -a .cache-llama-build/bin/. .cache-llama/
+          ls -la .cache-llama/
+
+      - name: Save GGUF cache
+        if: steps.gguf-cache.outputs.cache-hit != 'true'
+        continue-on-error: true # duplicate-key races are harmless
+        uses: actions/cache/save@v4
+        with:
+          path: models
+          key: ${{ env.GGUF_CACHE_KEY }}
+
+      - name: Save llama.cpp cache
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .cache-llama
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v1
