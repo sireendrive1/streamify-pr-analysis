@@ -258,6 +258,8 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
     shown = {p: {int(k): v for k, v in lines.items()} for p, lines in packet["shown_lines"].items()}
     elided_files = list(packet.get("elided_files") or [])
     total_files = int(packet.get("total_files") or (len(shown) + len(elided_files)))
+    shard_index = int(packet.get("shard_index") or 0)
+    shard_count = int(packet.get("shard_count") or 1)
 
     prompt_tokens = est_tokens(prompt_text)
     thinking, r_budget = choose_mode(prompt_tokens, reasoning_budget=reasoning_budget)
@@ -303,10 +305,11 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
     elapsed = time.monotonic() - started
 
     validation = validate_findings(result.get("findings"), shown)
+    model_label = f"{Path(model).name} ({quant})"
     comment = render_comment(
         {**result, "findings": validation.accepted},
         dropped_count=len(validation.dropped),
-        model_label=f"{Path(model).name} ({quant})",
+        model_label=model_label,
         head_sha=head_sha,
         fallback_status=None if status == "OK" else status,
         elided_files=elided_files,
@@ -316,7 +319,12 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
     )
     record = {
         "status": status, "elapsed_s": round(elapsed, 1), "timings": timings,
-        "runner": runner_label, "quant": quant,
+        "runner": runner_label, "quant": quant, "model_label": model_label,
+        "shard_index": shard_index, "shard_count": shard_count,
+        "reviewed_files": sorted(shown.keys()),
+        "elided_files": elided_files,
+        "total_files": total_files,
+        "accepted_findings": validation.accepted,
         "prompt_tokens_est": prompt_tokens, "thinking": thinking, "ctx": ctx,
         "accepted": len(validation.accepted), "dropped": len(validation.dropped),
         "stderr_tail": stderr_text[-2000:],

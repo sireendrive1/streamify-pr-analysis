@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from .fetcher import ChangedFile, GithubClient, parse_patch
-from .packet import PacketConfig, build_packet
+from .packet import DEFAULT_MAX_SHARDS, PacketConfig, build_packet, build_shard_plan
 
 
 def _files_from_fixture(data: dict) -> tuple[str, str | None, list[ChangedFile], dict, dict]:
@@ -38,6 +38,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out-dir", default="out")
     ap.add_argument("--max-base-files", type=int, default=8, help="Changed files whose base version to fetch for context.")
     ap.add_argument("--budget-tokens", type=int, default=5000, help="Review Packet token budget (spike A/B axis).")
+    ap.add_argument("--plan-only", action="store_true", help="Only compute and write shard-plan.json (no packet build).")
+    ap.add_argument("--max-shards", type=int, default=DEFAULT_MAX_SHARDS, help="Maximum parallel shards for XL PRs.")
+    ap.add_argument("--shard-plan", default="", help="Path to shard-plan.json for disjoint multi-shard packing.")
+    ap.add_argument("--shard-index", type=int, default=0, help="0-based index of this shard.")
     args = ap.parse_args(argv)
 
     base_contents: dict[str, str] = {}
@@ -66,25 +70,54 @@ def main(argv: list[str] | None = None) -> int:
     else:
         ap.error("--pr or --fixture is required")
 
+    out = Path(args.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    if args.plan_only:
+        plan = build_shard_plan(files, max_shards=args.max_shards)
+        (out / "shard-plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if gh_out:
+            with open(gh_out, "a", encoding="utf-8") as fh:
+                fh.write(f"shard_count={plan['shard_count']}\n")
+                fh.write(f"total_files={plan['total_files']}\n")
+                fh.write(f"viable_tokens_est={plan['viable_tokens_est']}\n")
+        print(f"wrote {out}/shard-plan.json (shard_count={plan['shard_count']}, "
+              f"max_shards={plan['max_shards']}, viable_tok~={plan['viable_tokens_est']}, "
+              f"total_files={plan['total_files']}, dropped={len(plan['dropped_files'])})")
+        return 0
+
+    total_files_override = len(files)
+    shard_count = 1
+    if args.shard_plan:
+        plan = json.loads(Path(args.shard_plan).read_text(encoding="utf-8"))
+        assignments = plan.get("assignments") or []
+        shard_count = max(1, len(assignments))
+        total_files_override = int(plan.get("total_files") or len(files))
+        if args.shard_index >= len(assignments):
+            raise SystemExit(f"shard_index {args.shard_index} out of range (shard_count={shard_count})")
+        assigned = set(assignments[args.shard_index])
+        files = [f for f in files if f.path in assigned]
+
     packet = build_packet(
         title=title, body=body, files=files, signals=signals,
         system_docs=system_docs, base_contents=base_contents,
         config=PacketConfig(budget_tokens=args.budget_tokens),
     )
-    out = Path(args.out_dir)
-    out.mkdir(parents=True, exist_ok=True)
     (out / "packet.md").write_text(packet.prompt_text, encoding="utf-8")
     (out / "packet.json").write_text(json.dumps({
         "valid_lines": packet.valid_lines,
         "shown_lines": {p: {str(k): v for k, v in lines.items()} for p, lines in packet.shown_lines.items()},
         "elided_files": packet.elided_files,
         "elided_line_count": packet.elided_line_count,
-        "total_files": packet.total_files,
+        "total_files": total_files_override,
+        "shard_index": args.shard_index,
+        "shard_count": shard_count,
         "budget_tokens": packet.est_tokens,
         "nonce": packet.nonce,
     }, indent=2), encoding="utf-8")
-    print(f"wrote {out}/packet.md + packet.json ({packet.est_tokens} est. tokens, "
-          f"{len(packet.shown_lines)} files packed, {len(packet.elided_files)} elided)")
+    print(f"wrote {out}/packet.md + packet.json (shard {args.shard_index + 1}/{shard_count}, "
+          f"{packet.est_tokens} est. tokens, {len(packet.shown_lines)} files packed, "
+          f"{len(packet.elided_files)} elided)")
     return 0
 
 

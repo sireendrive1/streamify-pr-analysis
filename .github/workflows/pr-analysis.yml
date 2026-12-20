@@ -1,10 +1,10 @@
-# Production PR analysis (RFC-011 Phase 1). Invoked ONLY via
-# workflow_dispatch from the Streamify thin trigger, pinned to an
-# immutable analyzer tag. Two-App topology:
+# Production PR analysis (RFC-011 Phase 1 + v1.3.0 multi-shard fan-out/fan-in).
+# Invoked ONLY via workflow_dispatch from the Streamify thin trigger, pinned to
+# an immutable analyzer tag. Two-App topology:
 #  - REVIEWER_APP (this repo's secrets/vars): contents:read on both repos,
 #    pull-requests:write + issues:write on Streamify ONLY. Minted fresh in
-#    the fetch step and again in the comment step — never present during
-#    inference (llama runs under a scrubbed env with no token at all).
+#    plan/fetch/merge steps — never present during inference (llama runs under
+#    a scrubbed env with no token at all).
 #  - The dispatch-side app lives in Streamify and never enters this repo.
 # Advisory only: writes one sticky comment, never approves, never pushes.
 name: PR Analysis
@@ -45,33 +45,108 @@ on:
 
 permissions:
   contents: read
-  actions: read # circuit-breaker run listing with the repo's own token
+  actions: read # circuit-breaker run listing + AVX-512 shard election
 
 concurrency:
   group: pr-analysis-${{ inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: "Plan shards (max 6)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      duplicate: ${{ steps.dedupe.outputs.duplicate }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      total_files: ${{ steps.plan.outputs.total_files }}
+      viable_tokens_est: ${{ steps.plan.outputs.viable_tokens_est }}
+      owner: ${{ steps.target.outputs.owner }}
+      repo: ${{ steps.target.outputs.repo }}
+    env:
+      TARGET_REPO: ${{ inputs.target_repo }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      HEAD_SHA: ${{ inputs.head_sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve target owner/repo
+        id: target
+        run: |
+          echo "owner=${TARGET_REPO%%/*}" >> "$GITHUB_OUTPUT"
+          echo "repo=${TARGET_REPO##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Mint reviewer token (plan)
+        id: mint-plan
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.repo }}
+          permission-contents: read
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Early dedupe (skip when sticky already covers this head SHA)
+        id: dedupe
+        env:
+          GH_TOKEN: ${{ steps.mint-plan.outputs.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [ "$FORCE" = "true" ]; then
+            echo "force=true — bypassing early dedupe"
+            echo "duplicate=false" >> "$GITHUB_OUTPUT"
+          else
+            python3 -m analyzer.comment \
+              --repo "$TARGET_REPO" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" \
+              --bot-login "${{ vars.REVIEWER_BOT_LOGIN }}" --check-only
+          fi
+
+      - name: Build deterministic shard plan
+        id: plan
+        if: steps.dedupe.outputs.duplicate != 'true'
+        env:
+          GH_TOKEN: ${{ steps.mint-plan.outputs.token }}
+        run: |
+          python3 -m analyzer.cli \
+            --repo "$TARGET_REPO" --pr "$PR_NUMBER" \
+            --out-dir out --plan-only --max-shards 6
+
+      - name: Upload shard plan artifact
+        if: steps.dedupe.outputs.duplicate != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-plan-${{ inputs.pr_number }}-${{ inputs.head_sha }}
+          path: out/shard-plan.json
+          retention-days: 1
+
   analyze:
-    name: "Analyze (shard ${{ matrix.shard }})"
+    name: "Analyze (probe ${{ matrix.probe }})"
+    needs: plan
+    if: needs.plan.outputs.duplicate != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     strategy:
       fail-fast: false
       max-parallel: 12
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        probe: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
       TARGET_REPO: ${{ inputs.target_repo }}
       PR_NUMBER: ${{ inputs.pr_number }}
       HEAD_SHA: ${{ inputs.head_sha }}
       QUANT_INPUT: Q4_K_M
+      SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
     steps:
       - name: Fast-discard gate (AVX-512 only)
         id: cpu
         run: |
           CPU_NAME=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | xargs || echo "unknown")
-          echo "Host CPU: $CPU_NAME (shard ${{ matrix.shard }})"
+          echo "Host CPU: $CPU_NAME (probe ${{ matrix.probe }})"
           if grep -qw avx512f /proc/cpuinfo; then
             echo "matched=true" >> "$GITHUB_OUTPUT"
             echo "AVX-512 ACQUIRED on $CPU_NAME"
@@ -82,18 +157,18 @@ jobs:
             echo "Fast-discarded (no AVX-512): \`$CPU_NAME\`" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # Distinct step name read by peer shards via actions:read so only ONE
-      # AVX-512 shard executes cache restore, inference, and comment upsert.
+      # Distinct step name read by peer probes via actions:read so up to
+      # SHARD_COUNT AVX-512 hosts get disjoint slots 0..K-1.
       - name: AVX512_MATCH
         if: steps.cpu.outputs.matched == 'true'
-        run: echo "shard=${{ matrix.shard }} matched avx512f"
+        run: echo "probe=${{ matrix.probe }} matched avx512f"
 
-      - name: Elect single AVX-512 winner
+      - name: Elect up to K AVX-512 winners
         id: win
         if: steps.cpu.outputs.matched == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          MY_JOB_NAME: "Analyze (shard ${{ matrix.shard }})"
+          MY_JOB_NAME: "Analyze (probe ${{ matrix.probe }})"
         run: |
           sleep 3
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
@@ -101,6 +176,7 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           run_id = os.environ["GITHUB_RUN_ID"]
           my_name = os.environ["MY_JOB_NAME"]
+          k = max(1, int(os.environ.get("SHARD_COUNT") or 1))
           tok = os.environ["GH_TOKEN"]
           req = urllib.request.Request(
               f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
@@ -114,14 +190,16 @@ jobs:
               for s in j.get("steps", []):
                   if s.get("name") == "AVX512_MATCH" and s.get("conclusion") == "success":
                       candidates.append((s.get("completed_at") or "9999", j["id"], j["name"]))
-          if not candidates:
-              print("winner=false")
+          candidates.sort()
+          winners = [name for _ts, _jid, name in candidates[:k]]
+          if my_name in winners:
+              slot = winners.index(my_name)
+              print("winner=true")
+              print(f"slot={slot}")
+              print(f"winners_count={len(winners)}")
           else:
-              candidates.sort()
-              win_ts, win_id, win_name = candidates[0]
-              is_win = (win_name == my_name)
-              print(f"winner={str(is_win).lower()}")
-              print(f"winner_job={win_id}")
+              print("winner=false")
+              print(f"winners_count={len(winners)}")
           PY
 
       - uses: actions/checkout@v4
@@ -134,6 +212,13 @@ jobs:
       - id: arch
         if: steps.win.outputs.winner == 'true'
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
+
+      - name: Download shard plan
+        if: steps.win.outputs.winner == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: shard-plan-${{ inputs.pr_number }}-${{ inputs.head_sha }}
+          path: plan
 
       - name: Select pinned model from lock
         if: steps.win.outputs.winner == 'true'
@@ -153,18 +238,6 @@ jobs:
           path: .cache-llama
           key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-avx512-v1
 
-      # The reviewer App is installed on TWO accounts (sireendrive1 and
-      # meraxes89). Without owner/repositories, create-github-app-token
-      # picks the first installation and writes to the wrong account
-      # (403 on the target repo). Pin to the target repo's owner.
-      - name: Resolve target owner/repo
-        id: target
-        if: steps.win.outputs.winner == 'true'
-        run: |
-          echo "owner=${TARGET_REPO%%/*}" >> "$GITHUB_OUTPUT"
-          echo "repo=${TARGET_REPO##*/}" >> "$GITHUB_OUTPUT"
-
-      # Fetch step: reviewer token exists only here (and in comment step).
       - name: Mint reviewer token (fetch)
         id: mint-fetch
         if: steps.win.outputs.winner == 'true'
@@ -172,17 +245,22 @@ jobs:
         with:
           app-id: ${{ vars.REVIEWER_APP_ID }}
           private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
-          owner: ${{ steps.target.outputs.owner }}
-          repositories: ${{ steps.target.outputs.repo }}
+          owner: ${{ needs.plan.outputs.owner }}
+          repositories: ${{ needs.plan.outputs.repo }}
           permission-contents: read
           permission-pull-requests: write
           permission-issues: write
 
-      - name: Build Review Packet (locked config, 5000 tokens)
+      - name: Build Review Packet for assigned shard
         if: steps.win.outputs.winner == 'true'
         env:
           GH_TOKEN: ${{ steps.mint-fetch.outputs.token }}
-        run: python3 -m analyzer.cli --repo "$TARGET_REPO" --pr "$PR_NUMBER" --out-dir out --budget-tokens 5000
+          SLOT: ${{ steps.win.outputs.slot }}
+        run: >-
+          python3 -m analyzer.cli
+          --repo "$TARGET_REPO" --pr "$PR_NUMBER"
+          --out-dir out --budget-tokens 5000
+          --shard-plan plan/shard-plan.json --shard-index "$SLOT"
 
       - name: Gate (circuit breaker + cache presence)
         id: gate
@@ -191,18 +269,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -m analyzer.gate --repo "$GITHUB_REPOSITORY" --model-file "models/$MODEL_FILE"
 
-      - name: Early dedupe (sticky already covers this head SHA)
-        id: dedupe
-        if: steps.win.outputs.winner == 'true'
-        env:
-          GH_TOKEN: ${{ steps.mint-fetch.outputs.token }}
-        run: >-
-          python3 -m analyzer.comment
-          --repo "$TARGET_REPO" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA"
-          --bot-login "${{ vars.REVIEWER_BOT_LOGIN }}" --check-only
-
       - name: Run inference (scrubbed env, no token present)
-        if: steps.win.outputs.winner == 'true' && steps.gate.outputs.enabled == 'true' && steps.dedupe.outputs.duplicate != 'true'
+        if: steps.win.outputs.winner == 'true' && steps.gate.outputs.enabled == 'true'
         run: >-
           python3 -u -m analyzer.spike
           --llama-cli .cache-llama/llama-cli
@@ -213,37 +281,91 @@ jobs:
           --head-sha "$HEAD_SHA"
           --stream
 
+      - name: Upload shard result artifact
+        if: always() && steps.win.outputs.winner == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-result-${{ steps.win.outputs.slot }}
+          path: |
+            spike-out/**
+            out/packet.md
+          retention-days: 7
+
+  merge:
+    name: "Merge shards & post sticky comment"
+    needs: [plan, analyze]
+    if: always() && needs.plan.outputs.duplicate != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TARGET_REPO: ${{ inputs.target_repo }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      HEAD_SHA: ${{ inputs.head_sha }}
+      FORCE: ${{ inputs.force }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download shard plan
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: shard-plan-${{ inputs.pr_number }}-${{ inputs.head_sha }}
+          path: plan
+
+      - name: Download all shard results
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-result-*
+          path: shard-results
+
+      - name: Merge shard results into one sticky comment
+        run: |
+          mkdir -p shard-results
+          PLAN_ARG=""
+          if [ -f plan/shard-plan.json ]; then
+            PLAN_ARG="--plan-json plan/shard-plan.json"
+          fi
+          python3 -m analyzer.merge \
+            --input-dir shard-results $PLAN_ARG \
+            --out-dir merged \
+            --head-sha "$HEAD_SHA" \
+            --fallback-status "NO_AVX512_RUNNER"
+
       - name: Mint reviewer token (comment)
         id: mint-comment
-        if: steps.win.outputs.winner == 'true'
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ vars.REVIEWER_APP_ID }}
           private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
-          owner: ${{ steps.target.outputs.owner }}
-          repositories: ${{ steps.target.outputs.repo }}
+          owner: ${{ needs.plan.outputs.owner }}
+          repositories: ${{ needs.plan.outputs.repo }}
           permission-contents: read
           permission-pull-requests: write
           permission-issues: write
 
-      - name: Upsert sticky comment (or deterministic fallback)
-        if: steps.win.outputs.winner == 'true' && steps.dedupe.outputs.duplicate != 'true'
+      - name: Upsert sticky comment
         env:
           GH_TOKEN: ${{ steps.mint-comment.outputs.token }}
-          FALLBACK_STATUS: ${{ steps.gate.outputs.fallback_status }}
-        run: >-
-          python3 -m analyzer.comment
-          --repo "$TARGET_REPO" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA"
-          --bot-login "${{ vars.REVIEWER_BOT_LOGIN }}"
-          --comment-file spike-out/comment-preview.md
-          --fallback-status "$FALLBACK_STATUS"
+        run: |
+          FORCE_ARG=""
+          if [ "$FORCE" = "true" ]; then
+            FORCE_ARG="--force"
+          fi
+          python3 -m analyzer.comment \
+            --repo "$TARGET_REPO" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" \
+            --bot-login "${{ vars.REVIEWER_BOT_LOGIN }}" \
+            --comment-file merged/comment-preview.md $FORCE_ARG
 
-      - name: Upload run artifact
-        if: always() && steps.win.outputs.winner == 'true'
+      - name: Upload merged artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: pr-analysis-${{ inputs.pr_number }}-${{ inputs.head_sha }}
           path: |
-            spike-out/**
-            out/packet.md
+            merged/**
+            plan/shard-plan.json
           retention-days: 7

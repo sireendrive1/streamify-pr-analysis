@@ -64,6 +64,103 @@ def file_priority(cf: ChangedFile) -> int:
     return 1
 
 
+DEFAULT_MAX_SHARDS = 6
+SHARD_SINGLE_THRESHOLD = 3500
+SHARD_TARGET_TOKENS = 3800
+
+
+def _file_est_tokens(cf: ChangedFile) -> int:
+    """Rough token cost for planning how many shards a PR needs."""
+    visible = [ln for ln in cf.lines if ln.new_line is not None]
+    if not visible:
+        return 0
+    header = est_tokens(f"FILE: {cf.path}\n") + 10
+    body = sum(est_tokens(f"L{ln.new_line:04d} {ln.kind}{ln.text}\n") + 1 for ln in visible[:160])
+    return header + body
+
+
+def choose_shard_count(files: list[ChangedFile], *, max_shards: int = DEFAULT_MAX_SHARDS,
+                       target_tokens: int = SHARD_TARGET_TOKENS) -> int:
+    """Choose 1..max_shards deterministically from viable diff token volume."""
+    viable = [cf for cf in files if file_priority(cf) < 9]
+    total_tok = sum(_file_est_tokens(cf) for cf in viable)
+    if total_tok <= SHARD_SINGLE_THRESHOLD:
+        return 1
+    needed = math.ceil(total_tok / max(1, target_tokens))
+    return max(1, min(max_shards, needed))
+
+
+def _dir_group(path: str) -> str:
+    parts = path.split("/")
+    if len(parts) <= 1:
+        return ""
+    if len(parts) <= 3:
+        return "/".join(parts[:-1])
+    return "/".join(parts[:3])
+
+
+def partition_files(files: list[ChangedFile], shard_count: int, *,
+                    max_shards: int = DEFAULT_MAX_SHARDS) -> list[list[str]]:
+    """Deterministically partition file paths across disjoint shards.
+
+    Each viable file is assigned to AT MOST ONE shard so VALID_LINES never
+    overlap. Related files in the same directory/module are grouped when
+    their combined size fits cleanly; otherwise Longest-Processing-Time
+    (LPT) places the largest remaining group into the lightest shard.
+    Dropped (priority 9) files are omitted from shards (reported as elided).
+    """
+    k = max(1, min(max_shards, shard_count))
+    viable = [cf for cf in files if file_priority(cf) < 9]
+    if k == 1:
+        return [[cf.path for cf in viable]]
+
+    # Group viable files by directory prefix so related code stays together.
+    groups: dict[str, list[ChangedFile]] = {}
+    for cf in viable:
+        groups.setdefault(_dir_group(cf.path), []).append(cf)
+
+    units: list[tuple[int, int, str, list[str]]] = []
+    for gname, gfiles in groups.items():
+        gfiles_sorted = sorted(gfiles, key=lambda c: (file_priority(c), -c.churn, c.path))
+        g_tok = sum(_file_est_tokens(c) for c in gfiles_sorted)
+        best_prio = min(file_priority(c) for c in gfiles_sorted)
+        # If one directory group alone exceeds ~1 shard target, break it into
+        # individual files so LPT can balance them across shards without overlap.
+        if len(gfiles_sorted) > 1 and g_tok > SHARD_TARGET_TOKENS:
+            for c in gfiles_sorted:
+                units.append((file_priority(c), -_file_est_tokens(c), c.path, [c.path]))
+        else:
+            units.append((best_prio, -g_tok, gname or gfiles_sorted[0].path, [c.path for c in gfiles_sorted]))
+
+    units.sort()
+    bins: list[list[str]] = [[] for _ in range(k)]
+    loads: list[int] = [0] * k
+    for _prio, neg_tok, _label, paths in units:
+        cost = -neg_tok
+        # Pick the lightest shard; tie-break by lowest shard index.
+        idx = min(range(k), key=lambda i: (loads[i], i))
+        bins[idx].extend(paths)
+        loads[idx] += cost
+    # Drop completely empty trailing bins only if caller asked for more shards than files.
+    return [b for b in bins if b] or [[]]
+
+
+def build_shard_plan(files: list[ChangedFile], *, max_shards: int = DEFAULT_MAX_SHARDS) -> dict:
+    """Build a JSON-serializable shard plan shared by all winning runners."""
+    k = choose_shard_count(files, max_shards=max_shards)
+    assignments = partition_files(files, k, max_shards=max_shards)
+    dropped = sorted(cf.path for cf in files if file_priority(cf) == 9)
+    total_tok = sum(_file_est_tokens(cf) for cf in files if file_priority(cf) < 9)
+    return {
+        "shard_count": len(assignments),
+        "max_shards": max_shards,
+        "total_files": len(files),
+        "viable_tokens_est": total_tok,
+        "assignments": assignments,
+        "dropped_files": dropped,
+    }
+
+
 def extract_invariants(markdown: str, cap_chars: int = 2400) -> str:
     """Keep only sections whose heading matches invariant-ish keywords."""
     kept: list[str] = []
