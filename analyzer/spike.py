@@ -77,7 +77,8 @@ def parse_timings(stderr: str) -> dict:
 
 def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
               system_prompt: Path, out_dir: Path, runner_label: str, quant: str,
-              head_sha: str = "") -> dict:
+              head_sha: str = "", n_predict: int = 1050, reasoning_budget: int = 400,
+              timeout_s: int = INFERENCE_TIMEOUT_S) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     prompt_file = out_dir / "prompt.txt"
     prompt_file.write_text(
@@ -86,27 +87,36 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
     packet = json.loads(packet_json.read_text(encoding="utf-8"))
     shown = {p: {int(k): v for k, v in lines.items()} for p, lines in packet["shown_lines"].items()}
 
-    cmd = build_command(llama_cli, model, str(prompt_file))
+    cmd = build_command(llama_cli, model, str(prompt_file),
+                        n_predict=n_predict, reasoning_budget=reasoning_budget)
     started = time.monotonic()
     stderr_text = ""
+    stdout_text = ""
     status = "OK"
     result: dict = {"summary": "", "risk": "unknown", "risk_rationale": "", "findings": []}
     timings: dict = {}
     try:
         proc = subprocess.run(cmd, env=clean_env(llama_cli), capture_output=True, text=True,
-                              timeout=INFERENCE_TIMEOUT_S)
-        stderr_text = proc.stderr
-        timings = parse_timings(proc.stderr)
-        (out_dir / "llama-stderr.txt").write_text(proc.stderr[-20000:], encoding="utf-8")
+                              timeout=timeout_s)
+        stderr_text = proc.stderr or ""
+        stdout_text = proc.stdout or ""
+        timings = parse_timings(stderr_text)
         if proc.returncode != 0:
             status = f"FALLBACK:LLAMA_EXIT_{proc.returncode}"
         else:
             try:
-                result = extract_json(proc.stdout)
+                result = extract_json(stdout_text)
             except Exception:
                 status = "FALLBACK:BAD_JSON"
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        # Preserve partial output — this is the diagnostic evidence for
+        # prefill-vs-decode timeouts (spike 50651394322 lost it entirely).
         status = "FALLBACK:INFERENCE_TIMEOUT"
+        stderr_text = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        stdout_text = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        timings = parse_timings(stderr_text)
+    (out_dir / "llama-stderr.txt").write_text(stderr_text[-20000:], encoding="utf-8")
+    (out_dir / "llama-stdout.txt").write_text(stdout_text[-20000:], encoding="utf-8")
     elapsed = time.monotonic() - started
 
     validation = validate_findings(result.get("findings"), shown)
@@ -150,12 +160,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--runner-label", default="unknown")
     ap.add_argument("--quant", default="Q4_K_M")
     ap.add_argument("--head-sha", default="")
+    ap.add_argument("--n-predict", type=int, default=1050)
+    ap.add_argument("--reasoning-budget", type=int, default=400)
+    ap.add_argument("--timeout-seconds", type=int, default=INFERENCE_TIMEOUT_S)
     args = ap.parse_args(argv)
     record = run_spike(
         llama_cli=args.llama_cli, model=args.model,
         packet_md=Path(args.packet_md), packet_json=Path(args.packet_json),
         system_prompt=Path(args.system_prompt), out_dir=Path(args.out_dir),
-        runner_label=args.runner_label, quant=args.quant, head_sha=args.head_sha)
+        runner_label=args.runner_label, quant=args.quant, head_sha=args.head_sha,
+        n_predict=args.n_predict, reasoning_budget=args.reasoning_budget,
+        timeout_s=args.timeout_seconds)
     print(f"{record['status']} elapsed={record['elapsed_s']}s accepted={record['accepted']} dropped={record['dropped']}")
     return 0
 

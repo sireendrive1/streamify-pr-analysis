@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from .fetcher import ChangedFile, GithubClient, parse_patch
-from .packet import build_packet
+from .packet import PacketConfig, build_packet
 
 
 def _files_from_fixture(data: dict) -> tuple[str, str | None, list[ChangedFile], dict, dict]:
@@ -37,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fixture", default="", help="Offline fixture JSON instead of API fetch.")
     ap.add_argument("--out-dir", default="out")
     ap.add_argument("--max-base-files", type=int, default=8, help="Changed files whose base version to fetch for context.")
+    ap.add_argument("--budget-tokens", type=int, default=6500, help="Review Packet token budget (spike A/B axis).")
     args = ap.parse_args(argv)
 
     base_contents: dict[str, str] = {}
@@ -67,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     packet = build_packet(
         title=title, body=body, files=files, signals=signals,
         system_docs=system_docs, base_contents=base_contents,
+        config=PacketConfig(budget_tokens=args.budget_tokens),
     )
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)

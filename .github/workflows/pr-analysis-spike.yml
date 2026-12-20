@@ -28,6 +28,21 @@ on:
         default: Q4_K_M
         type: choice
         options: [Q4_K_M, Q4_0]
+      budget_tokens:
+        description: Review Packet token budget (A/B axis)
+        required: true
+        default: 6500
+        type: number
+      n_predict:
+        description: Max generated tokens incl. reasoning (A/B axis)
+        required: true
+        default: 1050
+        type: number
+      reasoning_budget:
+        description: Thinking token cap, 0 = no thinking (A/B axis)
+        required: true
+        default: 400
+        type: number
 
 permissions:
   contents: read
@@ -45,6 +60,9 @@ jobs:
       TARGET_REPO: ${{ inputs.target_repo }}
       PR_NUMBER: ${{ inputs.pr_number }}
       RUNNER_LABEL: ${{ inputs.runner }}
+      BUDGET_TOKENS: ${{ inputs.budget_tokens }}
+      N_PREDICT: ${{ inputs.n_predict }}
+      REASONING_BUDGET: ${{ inputs.reasoning_budget }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -83,7 +101,7 @@ jobs:
         run: .cache-llama/llama-cli --help > spike-help.txt 2>&1 || true
 
       - name: Build Review Packet (read-only API)
-        run: python3 -m analyzer.cli --repo "$TARGET_REPO" --pr "$PR_NUMBER" --out-dir out
+        run: python3 -m analyzer.cli --repo "$TARGET_REPO" --pr "$PR_NUMBER" --out-dir out --budget-tokens "$BUDGET_TOKENS"
 
       - name: Run spike inference (env-scrubbed, artifact only)
         run: >-
@@ -93,6 +111,7 @@ jobs:
           --packet-md out/packet.md --packet-json out/packet.json
           --out-dir spike-out
           --runner-label "$RUNNER_LABEL" --quant "$MODEL_QUANT"
+          --n-predict "$N_PREDICT" --reasoning-budget "$REASONING_BUDGET"
 
       - name: Upload spike artifact
         if: always()

@@ -76,6 +76,26 @@ class Phase02Test(unittest.TestCase):
             self.assertTrue((root / "spike-out" / "metrics.csv").exists())
             self.assertTrue((root / "spike-out" / "comment-preview.md").exists())
 
+    def test_timeout_preserves_partial_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake = root / "llama-cli"
+            fake.write_text("#!/bin/sh\necho partial-progress >&2\necho '{\"partial\":' \nsleep 5\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            packet_md = root / "packet.md"
+            packet_md.write_text("x")
+            packet_json = root / "packet.json"
+            packet_json.write_text(json.dumps({"shown_lines": {}}))
+            system = root / "sys.md"
+            system.write_text("s")
+            record = run_spike(llama_cli=str(fake), model="m.gguf", packet_md=packet_md,
+                               packet_json=packet_json, system_prompt=system,
+                               out_dir=root / "o", runner_label="fake", quant="Q4_K_M",
+                               timeout_s=1)
+            self.assertEqual(record["status"], "FALLBACK:INFERENCE_TIMEOUT")
+            self.assertIn("partial-progress", record["stderr_tail"])
+            self.assertIn("partial", (root / "o" / "llama-stdout.txt").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
