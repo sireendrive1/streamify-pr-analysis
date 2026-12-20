@@ -86,7 +86,21 @@ jobs:
             ldd .cache-llama/llama-cli
             exit 1
           fi
-          .cache-llama/llama-cli --version || .cache-llama/llama-cli --help > /dev/null
+          # Prove the cached binary runs WITHOUT the build tree present and
+          # under the same scrubbed env the spike uses (RUNPATH in v1.2.0
+          # build-tree binaries points at the absolute build path — spike
+          # 50650749037 failed exactly there despite this step passing).
+          mv .cache-llama-build .cache-llama-build.aside
+          set +e
+          env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PWD/.cache-llama" .cache-llama/llama-cli --version
+          test_rc=$?
+          if [ $test_rc -ne 0 ]; then
+            env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PWD/.cache-llama" .cache-llama/llama-cli --help > /dev/null
+            test_rc=$?
+          fi
+          set -e
+          mv .cache-llama-build.aside .cache-llama-build
+          test $test_rc -eq 0
           ls -la .cache-llama/
 
       - name: Save GGUF cache

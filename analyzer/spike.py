@@ -20,8 +20,17 @@ from .validate import validate_findings
 INFERENCE_TIMEOUT_S = 190
 
 
-def clean_env() -> dict[str, str]:
-    return {"PATH": "/usr/bin:/bin"}
+def clean_env(llama_cli: str = "") -> dict[str, str]:
+    """Scrubbed env: PATH only, plus LD_LIBRARY_PATH=<llama dir>.
+
+    The build-tree binary's RUNPATH points at the original absolute build
+    path (gone in spike jobs), so the loader needs the cache dir explicitly.
+    A filesystem path is not a secret; no tokens ever enter this env.
+    """
+    env = {"PATH": "/usr/bin:/bin"}
+    if llama_cli:
+        env["LD_LIBRARY_PATH"] = str(Path(llama_cli).resolve().parent)
+    return env
 
 
 def build_command(llama_cli: str, model: str, prompt_file: str, *,
@@ -84,7 +93,7 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
     result: dict = {"summary": "", "risk": "unknown", "risk_rationale": "", "findings": []}
     timings: dict = {}
     try:
-        proc = subprocess.run(cmd, env=clean_env(), capture_output=True, text=True,
+        proc = subprocess.run(cmd, env=clean_env(llama_cli), capture_output=True, text=True,
                               timeout=INFERENCE_TIMEOUT_S)
         stderr_text = proc.stderr
         timings = parse_timings(proc.stderr)

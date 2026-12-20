@@ -37,6 +37,8 @@ class Phase02Test(unittest.TestCase):
         for flag in ("--no-mmproj", "--reasoning-budget", "400", "-fa", "-ctk", "q8_0", "-n", "1050"):
             self.assertIn(flag, cmd)
         self.assertEqual(clean_env(), {"PATH": "/usr/bin:/bin"})
+        self.assertEqual(clean_env("/tmp/x/llama-cli"),
+                         {"PATH": "/usr/bin:/bin", "LD_LIBRARY_PATH": "/tmp/x"})
 
     def test_extract_json_strips_think(self):
         out = extract_json("<think>draft reasoning</think>\n```json\n{\"summary\": \"ok\"}\n```")

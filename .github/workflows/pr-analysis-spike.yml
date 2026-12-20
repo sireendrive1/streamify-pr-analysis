@@ -78,6 +78,8 @@ jobs:
         run: python3 -m analyzer.downloader verify --quant "${QUANT_INPUT:-Q4_K_M}"
 
       - name: Capture llama-cli --help (flag verification for the spike log)
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/.cache-llama
         run: .cache-llama/llama-cli --help > spike-help.txt 2>&1 || true
 
       - name: Build Review Packet (read-only API)
