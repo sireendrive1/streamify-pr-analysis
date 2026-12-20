@@ -134,6 +134,8 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
         else:
             try:
                 result = extract_json(stdout_text)
+                if result.get("risk") not in ("low", "medium", "high"):
+                    status = "FALLBACK:BAD_RISK"
             except Exception:
                 status = "FALLBACK:BAD_JSON"
     except subprocess.TimeoutExpired as exc:

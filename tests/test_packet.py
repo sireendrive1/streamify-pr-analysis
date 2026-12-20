@@ -71,6 +71,21 @@ class PacketTest(unittest.TestCase):
         self.assertEqual(len(packet.shown_lines["scripts/pr_digest.py"]), 30)
         self.assertIn("within-file elided", packet.prompt_text)
 
+    def test_first_pass_partial_slice_beats_starvation(self):
+        # Spike 50655510273: a 48-line slice that doesn't fit must degrade
+        # to a partial slice (>=8 lines), not elide the file entirely.
+        def big_patch(n, ch, width):
+            lines = "\n".join("+" + ch * width for _ in range(n))
+            return f"@@ -0,0 +1,{n} @@\n{lines}\n"
+        files = [
+            cf(".github/workflows/ci.yml", big_patch(60, "x", 120), additions=60, deletions=0),
+            cf("scripts/pr_digest.py", big_patch(100, "y", 40), additions=100, deletions=0),
+        ]
+        packet = build_packet(title="t", body=None, files=files, signals={},
+                              config=PacketConfig(budget_tokens=2200))
+        self.assertIn("scripts/pr_digest.py", packet.shown_lines)
+        self.assertGreaterEqual(len(packet.shown_lines["scripts/pr_digest.py"]), 8)
+
     def test_extract_invariants_filters_sections(self):
         md = "# A\n## Invariants\nkeep\n## Footguns\nkeep2\n## Random\n\ndrop\n"
         out = extract_invariants(md)

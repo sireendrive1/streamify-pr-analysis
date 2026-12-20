@@ -158,16 +158,28 @@ def build_packet(
 
     visible_by_path: dict[str, list] = {}
     included: dict[str, list] = {}
-    for cf in viable:  # pass 1: first slice for everyone
+    # Pass 1 per-file token cap: an equal share of the pass-1 budget, so an
+    # early file's long lines cannot starve later files (spike 50655510273).
+    pass1_cap = max(160, remaining // max(1, len(viable))) if viable else 0
+    for cf in viable:  # pass 1: first slice for everyone (greedy, partial OK)
         visible = [ln for ln in cf.lines if ln.new_line is not None]
         visible_by_path[cf.path] = visible
-        take = visible[: cfg.first_pass_lines]
-        cost = est_tokens(f"FILE: {cf.path}\n") + 10 + sum(line_cost(ln) for ln in take)
-        if cost > remaining:
+        # Greedy line-by-line: an all-or-nothing 48-line slice that doesn't
+        # fit must degrade to a smaller slice, not skip the file entirely.
+        budget = min(pass1_cap, remaining) - est_tokens(f"FILE: {cf.path}\n") - 10
+        take: list = []
+        spent = 0
+        for ln in visible[: cfg.first_pass_lines]:
+            c = line_cost(ln)
+            if c > budget - spent:
+                break
+            spent += c
+            take.append(ln)
+        if not take or (len(take) < 8 and len(take) < len(visible)):
             elided_files.append(cf.path)
             elided_lines += len(visible)
             continue
-        remaining -= cost
+        remaining -= est_tokens(f"FILE: {cf.path}\n") + 10 + spent
         included[cf.path] = list(take)
     for cf in viable:  # pass 2: deep-fill packed files up to the per-file cap
         if cf.path not in included:

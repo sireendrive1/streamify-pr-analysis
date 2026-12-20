@@ -88,6 +88,24 @@ class Phase02Test(unittest.TestCase):
             self.assertTrue((root / "spike-out" / "metrics.csv").exists())
             self.assertTrue((root / "spike-out" / "comment-preview.md").exists())
 
+    def test_bad_risk_enum_falls_back(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake = root / "llama-cli"
+            fake.write_text("#!/bin/sh\nprintf '%s' "
+                            "'{\"summary\":\"s\",\"risk\":\"none\",\"risk_rationale\":\"r\",\"findings\":[]}'\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            packet_md = root / "packet.md"
+            packet_md.write_text("x")
+            packet_json = root / "packet.json"
+            packet_json.write_text(json.dumps({"shown_lines": {}}))
+            system = root / "sys.md"
+            system.write_text("s")
+            record = run_spike(llama_cli=str(fake), model="m.gguf", packet_md=packet_md,
+                               packet_json=packet_json, system_prompt=system,
+                               out_dir=root / "o", runner_label="fake", quant="Q4_K_M")
+            self.assertEqual(record["status"], "FALLBACK:BAD_RISK")
+
     def test_timeout_preserves_partial_output(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
