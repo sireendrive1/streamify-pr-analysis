@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from analyzer.downloader import load_lock, select_quant, sha256_file, shell_lines, verify_file
-from analyzer.spike import build_command, clean_env, extract_json, parse_timings, run_spike
+from analyzer.spike import build_command, clean_env, extract_json, normalize_risk, parse_timings, run_spike
 
 
 class Phase02Test(unittest.TestCase):
@@ -88,12 +88,18 @@ class Phase02Test(unittest.TestCase):
             self.assertTrue((root / "spike-out" / "metrics.csv").exists())
             self.assertTrue((root / "spike-out" / "comment-preview.md").exists())
 
+    def test_normalize_risk_aliases(self):
+        self.assertEqual(normalize_risk("none"), "low")
+        self.assertEqual(normalize_risk(" Low "), "low")
+        self.assertEqual(normalize_risk("HIGH"), "high")
+        self.assertEqual(normalize_risk("banana"), "banana")
+
     def test_bad_risk_enum_falls_back(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fake = root / "llama-cli"
             fake.write_text("#!/bin/sh\nprintf '%s' "
-                            "'{\"summary\":\"s\",\"risk\":\"none\",\"risk_rationale\":\"r\",\"findings\":[]}'\n")
+                            "'{\"summary\":\"s\",\"risk\":\"banana\",\"risk_rationale\":\"r\",\"findings\":[]}'\n")
             fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
             packet_md = root / "packet.md"
             packet_md.write_text("x")

@@ -158,14 +158,19 @@ def build_packet(
 
     visible_by_path: dict[str, list] = {}
     included: dict[str, list] = {}
-    # Pass 1 per-file token cap: an equal share of the pass-1 budget, so an
-    # early file's long lines cannot starve later files (spike 50655510273).
-    pass1_cap = max(160, remaining // max(1, len(viable))) if viable else 0
+    # Pass 1 per-file token cap: a priority-WEIGHTED share of the pass-1
+    # budget (P0 2x, P1 1.5x, P2 1x, P3 0.5x), so an early file's long
+    # lines cannot starve later files (spike 50655510273) while core
+    # logic still gets more depth than docs (spike 50657151686).
+    _weights = {0: 2.0, 1: 1.5, 2: 1.0, 3: 0.5}
+    _total_w = sum(_weights.get(file_priority(cf), 1.0) for cf in viable) or 1.0
+    _pass1_total = remaining
     for cf in viable:  # pass 1: first slice for everyone (greedy, partial OK)
         visible = [ln for ln in cf.lines if ln.new_line is not None]
         visible_by_path[cf.path] = visible
         # Greedy line-by-line: an all-or-nothing 48-line slice that doesn't
         # fit must degrade to a smaller slice, not skip the file entirely.
+        pass1_cap = max(160, int(_pass1_total * _weights.get(file_priority(cf), 1.0) / _total_w))
         budget = min(pass1_cap, remaining) - est_tokens(f"FILE: {cf.path}\n") - 10
         take: list = []
         spent = 0

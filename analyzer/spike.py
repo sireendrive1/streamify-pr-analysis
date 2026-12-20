@@ -48,6 +48,14 @@ def build_command(llama_cli: str, model: str, prompt_file: str, *,
     ]
 
 
+RISK_ALIASES = {"none": "low", "no risk": "low", "low-risk": "low", "minimal": "low"}
+
+
+def normalize_risk(value: object) -> str:
+    s = str(value or "").strip().lower()
+    return RISK_ALIASES.get(s, s)
+
+
 def extract_json(text: str) -> dict:
     """Extract the model's JSON object from llama-cli interactive output.
 
@@ -134,6 +142,7 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
         else:
             try:
                 result = extract_json(stdout_text)
+                result["risk"] = normalize_risk(result.get("risk"))
                 if result.get("risk") not in ("low", "medium", "high"):
                     status = "FALLBACK:BAD_RISK"
             except Exception:

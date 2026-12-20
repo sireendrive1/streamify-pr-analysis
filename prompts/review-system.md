@@ -20,3 +20,5 @@ Rules:
 - If content was ELIDED, do not claim it is missing from the PR.
 - Output JSON only, matching: summary, risk, risk_rationale, findings[]
   {severity, category, path, line, evidence_quote, issue, suggestion}.
+- `risk` MUST be exactly one of "low", "medium", "high" — use "low" when
+  there are no issues. NEVER "none" or "unknown".
