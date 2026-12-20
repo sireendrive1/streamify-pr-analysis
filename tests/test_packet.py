@@ -108,6 +108,20 @@ class PacketTest(unittest.TestCase):
         self.assertIn("keep2", out)
         self.assertNotIn("drop", out)
 
+    def test_crowded_xl_pr_packs_multiple_core_files(self):
+        # Regression (PR #696 run 50684105442): 22 viable files + 2.8 chars/tok
+        # divided pass-1 budget to ~186 tok/file, dropping 21 files below the
+        # 8-line floor and leaving only 1/23 reviewed.
+        def kt_patch(n=40):
+            lines = "\n".join(f"+    val item{i} = computeSomethingImportant(value{i}, other{i})" for i in range(n))
+            return f"@@ -0,0 +1,{n} @@\n{lines}\n"
+        files = [cf(f"core/data/Dao{i}.kt", kt_patch(), additions=40, deletions=0) for i in range(10)]
+        files += [cf(f"core/data/Dao{i}Test.kt", kt_patch(), additions=40, deletions=0) for i in range(8)]
+        files += [cf(f"docs/page{i}.md", kt_patch(), additions=40, deletions=0) for i in range(4)]
+        packet = build_packet(title="xl", body=None, files=files, signals={},
+                              config=PacketConfig(budget_tokens=5000))
+        self.assertGreaterEqual(len(packet.shown_lines), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

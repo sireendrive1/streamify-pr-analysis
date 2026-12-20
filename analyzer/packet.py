@@ -167,18 +167,22 @@ def build_packet(
     visible_by_path: dict[str, list] = {}
     included: dict[str, list] = {}
     # Pass 1 per-file token cap: a priority-WEIGHTED share of the pass-1
-    # budget (P0 2x, P1 1.5x, P2 1x, P3 0.5x), so an early file's long
-    # lines cannot starve later files (spike 50655510273) while core
-    # logic still gets more depth than docs (spike 50657151686).
+    # budget (P0 2x, P1 1.5x, P2 1x, P3 0.5x). On crowded PRs (>6 viable
+    # files), exclude P2 tests / P3 docs from the denominator so high-risk
+    # P0/P1 files are not starved below the minimum slice floor.
     _weights = {0: 2.0, 1: 1.5, 2: 1.0, 3: 0.5}
-    _total_w = sum(_weights.get(file_priority(cf), 1.0) for cf in viable) or 1.0
+    crowded = len(viable) > 6
+    core_viable = [cf for cf in viable if file_priority(cf) <= 1] if crowded else viable
+    _denom_files = core_viable or viable
+    _total_w = sum(_weights.get(file_priority(cf), 1.0) for cf in _denom_files) or 1.0
     _pass1_total = remaining
+    min_slice = 4 if crowded else 8
     for cf in viable:  # pass 1: first slice for everyone (greedy, partial OK)
         visible = [ln for ln in cf.lines if ln.new_line is not None]
         visible_by_path[cf.path] = visible
-        # Greedy line-by-line: an all-or-nothing 48-line slice that doesn't
-        # fit must degrade to a smaller slice, not skip the file entirely.
-        pass1_cap = max(160, int(_pass1_total * _weights.get(file_priority(cf), 1.0) / _total_w))
+        # Floor of 320 tokens prevents crowded 2.8-chars/tok budgets from
+        # slicing every file below min_slice and leaving budget unspent.
+        pass1_cap = max(320, int(_pass1_total * _weights.get(file_priority(cf), 1.0) / _total_w))
         budget = min(pass1_cap, remaining) - est_tokens(f"FILE: {cf.path}\n") - 10
         take: list = []
         spent = 0
@@ -188,7 +192,7 @@ def build_packet(
                 break
             spent += c
             take.append(ln)
-        if not take or (len(take) < 8 and len(take) < len(visible)):
+        if not take or (len(take) < min_slice and len(take) < len(visible)):
             elided_files.append(cf.path)
             elided_lines += len(visible)
             continue
