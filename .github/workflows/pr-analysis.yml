@@ -1,0 +1,150 @@
+# Production PR analysis (RFC-011 Phase 1). Invoked ONLY via
+# workflow_dispatch from the Streamify thin trigger, pinned to an
+# immutable analyzer tag. Two-App topology:
+#  - REVIEWER_APP (this repo's secrets/vars): contents:read on both repos,
+#    pull-requests:write + issues:write on Streamify ONLY. Minted fresh in
+#    the fetch step and again in the comment step — never present during
+#    inference (llama runs under a scrubbed env with no token at all).
+#  - The dispatch-side app lives in Streamify and never enters this repo.
+# Advisory only: writes one sticky comment, never approves, never pushes.
+name: PR Analysis
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: Repo the PR belongs to
+        required: true
+        default: meraxes89/streamify-apk
+        type: string
+      pr_number:
+        required: true
+        type: number
+      head_sha:
+        required: true
+        type: string
+      base_sha:
+        required: true
+        type: string
+      is_fork:
+        required: true
+        default: false
+        type: boolean
+      author_association:
+        required: true
+        default: NONE
+        type: string
+      delivery_id:
+        required: false
+        default: ""
+        type: string
+      force:
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read # circuit-breaker run listing with the repo's own token
+
+concurrency:
+  group: pr-analysis-${{ inputs.pr_number }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      TARGET_REPO: ${{ inputs.target_repo }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      HEAD_SHA: ${{ inputs.head_sha }}
+      QUANT_INPUT: Q4_K_M
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - id: arch
+        run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
+
+      - name: Select pinned model from lock
+        run: python3 -m analyzer.downloader shell --quant "$QUANT_INPUT" >> "$GITHUB_ENV"
+
+      - name: Restore GGUF cache (restore-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: models
+          key: ${{ env.GGUF_CACHE_KEY }}
+
+      - name: Restore llama.cpp cache (restore-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache-llama
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v2
+
+      # Fetch step: reviewer token exists only here (and in comment step).
+      - name: Mint reviewer token (fetch)
+        id: mint-fetch
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Build Review Packet (locked config, 6500 tokens)
+        env:
+          GH_TOKEN: ${{ steps.mint-fetch.outputs.token }}
+        run: python3 -m analyzer.cli --repo "$TARGET_REPO" --pr "$PR_NUMBER" --out-dir out --budget-tokens 6500
+
+      - name: Gate (circuit breaker + cache presence)
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m analyzer.gate --repo "$GITHUB_REPOSITORY" --model-file "models/$MODEL_FILE"
+
+      - name: Run inference (scrubbed env, no token present)
+        if: steps.gate.outputs.enabled == 'true'
+        run: >-
+          python3 -m analyzer.spike
+          --llama-cli .cache-llama/llama-cli
+          --model "models/$MODEL_FILE"
+          --packet-md out/packet.md --packet-json out/packet.json
+          --out-dir spike-out
+          --runner-label ubuntu-latest --quant "$MODEL_QUANT"
+          --head-sha "$HEAD_SHA"
+          --n-predict 1050 --reasoning-budget 400
+
+      - name: Mint reviewer token (comment)
+        id: mint-comment
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Upsert sticky comment (or deterministic fallback)
+        env:
+          GH_TOKEN: ${{ steps.mint-comment.outputs.token }}
+          FALLBACK_STATUS: ${{ steps.gate.outputs.fallback_status }}
+        run: >-
+          python3 -m analyzer.comment
+          --repo "$TARGET_REPO" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA"
+          --bot-login "${{ vars.REVIEWER_BOT_LOGIN }}"
+          --comment-file spike-out/comment-preview.md
+          --fallback-status "$FALLBACK_STATUS"
+
+      - name: Upload run artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-analysis-${{ inputs.pr_number }}-${{ inputs.head_sha }}
+          path: |
+            spike-out/**
+            out/packet.md
+          retention-days: 7
