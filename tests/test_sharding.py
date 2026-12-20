@@ -118,6 +118,41 @@ class TestSharding(unittest.TestCase):
         self.assertEqual(merged["status"], "FALLBACK:NO_AVX512_RUNNER")
         self.assertIn("NO_AVX512_RUNNER", comment)
 
+    def test_failed_shard_files_counted_as_elided(self):
+        records = [
+            {
+                "status": "OK", "shard_index": 0, "shard_count": 2,
+                "quant": "Q4_K_M", "model_label": "Qwen3.5-4B (Q4_K_M)",
+                "reviewed_files": ["docs/S01.md"], "elided_files": [],
+                "total_files": 4, "prompt_tokens_est": 3000, "dropped": 0,
+                "result": {"summary": "Doc ok.", "risk": "low", "risk_rationale": "Doc only"},
+                "accepted_findings": [],
+            },
+            {
+                "status": "FALLBACK:LLAMA_EXIT_-4", "shard_index": 1, "shard_count": 2,
+                "quant": "Q4_K_M", "model_label": "Qwen3.5-4B (Q4_K_M)",
+                "reviewed_files": ["app/Player.kt", "app/PlayerTest.kt"], "elided_files": [],
+                "total_files": 4, "prompt_tokens_est": 4200, "dropped": 0,
+                "result": {"summary": "", "risk": "unknown", "risk_rationale": ""},
+                "accepted_findings": [],
+            },
+        ]
+        merged, comment = merge_shard_records(
+            records, head_sha="abc123", planned_shards=2,
+            total_files=4, dropped_files=["CHANGELOG.md"],
+        )
+        self.assertEqual(merged["reviewed_files"], ["docs/S01.md"])
+        self.assertEqual(merged["elided_files"], ["CHANGELOG.md", "app/Player.kt", "app/PlayerTest.kt"])
+        self.assertIn("1/2 shards, 1 failed", comment)
+        self.assertIn("reviewed `1/4` files", comment)
+
+    def test_large_doc_does_not_trigger_extra_shard(self):
+        files = [
+            _make_file("docs/systems/S01-android-shell.md", 150, line_len=80),
+            _make_file("app/Player.kt", 20, line_len=40),
+        ]
+        self.assertEqual(choose_shard_count(files), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

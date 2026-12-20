@@ -81,9 +81,14 @@ def _file_est_tokens(cf: ChangedFile) -> int:
 
 def choose_shard_count(files: list[ChangedFile], *, max_shards: int = DEFAULT_MAX_SHARDS,
                        target_tokens: int = SHARD_TARGET_TOKENS) -> int:
-    """Choose 1..max_shards deterministically from viable diff token volume."""
-    viable = [cf for cf in files if file_priority(cf) < 9]
-    total_tok = sum(_file_est_tokens(cf) for cf in viable)
+    """Choose 1..max_shards deterministically from code diff token volume.
+
+    P3 markdown docs are excluded from the shard-count trigger so a +2/-2 doc
+    edit with large context lines does not spin up an extra runner (PR #717).
+    """
+    code_viable = [cf for cf in files if file_priority(cf) <= 2]
+    countable = code_viable or [cf for cf in files if file_priority(cf) < 9]
+    total_tok = sum(_file_est_tokens(cf) for cf in countable)
     if total_tok <= SHARD_SINGLE_THRESHOLD:
         return 1
     needed = math.ceil(total_tok / max(1, target_tokens))

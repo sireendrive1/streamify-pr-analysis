@@ -90,6 +90,13 @@ def merge_shard_records(records: list[dict], *, head_sha: str = "",
         elided_set.update(r.get("elided_files") or [])
         total_prompt_tok += int(r.get("prompt_tokens_est") or 0)
         total_dropped_ungrounded += int(r.get("dropped") or 0)
+    # Files assigned to failed shards must still be accounted for as elided so
+    # reviewed + elided always equals total_files (PR #717 bug: Shard 1 crashed
+    # and its 2 code files vanished from the coverage disclosure).
+    failed_records = [r for r in records if r.get("status") != "OK"]
+    for r in failed_records:
+        elided_set.update(r.get("reviewed_files") or [])
+        elided_set.update(r.get("elided_files") or [])
     elided_set -= reviewed_set
     computed_total = total_files or max(
         [int(r.get("total_files") or 0) for r in records] + [len(reviewed_set) + len(elided_set)]
@@ -101,7 +108,8 @@ def merge_shard_records(records: list[dict], *, head_sha: str = "",
         quant = ok_records[0].get("quant", "Q4_K_M")
         first_model = f"Qwen3.5-4B ({quant})"
     if shard_count_actual > 1:
-        model_label = f"{first_model} · {len(ok_records)}/{shard_count_actual} shards"
+        fail_note = f", {len(failed_records)} failed" if failed_records else ""
+        model_label = f"{first_model} · {len(ok_records)}/{shard_count_actual} shards{fail_note}"
     else:
         model_label = first_model
 

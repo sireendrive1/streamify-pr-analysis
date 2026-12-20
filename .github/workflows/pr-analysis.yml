@@ -147,14 +147,14 @@ jobs:
         run: |
           CPU_NAME=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | xargs || echo "unknown")
           echo "Host CPU: $CPU_NAME (probe ${{ matrix.probe }})"
-          if grep -qw avx512f /proc/cpuinfo; then
+          if grep -qw avx512f /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo && grep -qw avx512_bf16 /proc/cpuinfo; then
             echo "matched=true" >> "$GITHUB_OUTPUT"
-            echo "AVX-512 ACQUIRED on $CPU_NAME"
-            echo "AVX-512 acquired: \`$CPU_NAME\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "AVX-512 (VNNI+BF16) ACQUIRED on $CPU_NAME"
+            echo "AVX-512 (VNNI+BF16) acquired: \`$CPU_NAME\`" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "matched=false" >> "$GITHUB_OUTPUT"
-            echo "Non-AVX-512 ($CPU_NAME) — fast-discarding."
-            echo "Fast-discarded (no AVX-512): \`$CPU_NAME\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "No AVX-512 VNNI+BF16 ($CPU_NAME) — fast-discarding."
+            echo "Fast-discarded (no AVX-512 VNNI+BF16): \`$CPU_NAME\`" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       # Distinct step name read by peer probes via actions:read so up to
@@ -236,7 +236,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .cache-llama
-          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-avx512-v1
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-avx512-vnni-bf16-v1
 
       - name: Mint reviewer token (fetch)
         id: mint-fetch
