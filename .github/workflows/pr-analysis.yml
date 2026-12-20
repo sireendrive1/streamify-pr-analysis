@@ -53,36 +53,105 @@ concurrency:
 
 jobs:
   analyze:
+    name: "Analyze (shard ${{ matrix.shard }})"
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
       TARGET_REPO: ${{ inputs.target_repo }}
       PR_NUMBER: ${{ inputs.pr_number }}
       HEAD_SHA: ${{ inputs.head_sha }}
       QUANT_INPUT: Q4_K_M
     steps:
+      - name: Fast-discard gate (AVX-512 only)
+        id: cpu
+        run: |
+          CPU_NAME=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | xargs || echo "unknown")
+          echo "Host CPU: $CPU_NAME (shard ${{ matrix.shard }})"
+          if grep -qw avx512f /proc/cpuinfo; then
+            echo "matched=true" >> "$GITHUB_OUTPUT"
+            echo "AVX-512 ACQUIRED on $CPU_NAME"
+            echo "AVX-512 acquired: \`$CPU_NAME\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "matched=false" >> "$GITHUB_OUTPUT"
+            echo "Non-AVX-512 ($CPU_NAME) — fast-discarding."
+            echo "Fast-discarded (no AVX-512): \`$CPU_NAME\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Distinct step name read by peer shards via actions:read so only ONE
+      # AVX-512 shard executes cache restore, inference, and comment upsert.
+      - name: AVX512_MATCH
+        if: steps.cpu.outputs.matched == 'true'
+        run: echo "shard=${{ matrix.shard }} matched avx512f"
+
+      - name: Elect single AVX-512 winner
+        id: win
+        if: steps.cpu.outputs.matched == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MY_JOB_NAME: "Analyze (shard ${{ matrix.shard }})"
+        run: |
+          sleep 3
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, urllib.request
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          my_name = os.environ["MY_JOB_NAME"]
+          tok = os.environ["GH_TOKEN"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
+              headers={"Accept": "application/vnd.github+json",
+                       "Authorization": f"Bearer {tok}",
+                       "X-GitHub-Api-Version": "2022-11-28"},
+          )
+          data = json.loads(urllib.request.urlopen(req, timeout=20).read())
+          candidates = []
+          for j in data.get("jobs", []):
+              for s in j.get("steps", []):
+                  if s.get("name") == "AVX512_MATCH" and s.get("conclusion") == "success":
+                      candidates.append((s.get("completed_at") or "9999", j["id"], j["name"]))
+          if not candidates:
+              print("winner=false")
+          else:
+              candidates.sort()
+              win_ts, win_id, win_name = candidates[0]
+              is_win = (win_name == my_name)
+              print(f"winner={str(is_win).lower()}")
+              print(f"winner_job={win_id}")
+          PY
+
       - uses: actions/checkout@v4
+        if: steps.win.outputs.winner == 'true'
       - uses: actions/setup-python@v5
+        if: steps.win.outputs.winner == 'true'
         with:
           python-version: "3.12"
 
       - id: arch
+        if: steps.win.outputs.winner == 'true'
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
 
       - name: Select pinned model from lock
+        if: steps.win.outputs.winner == 'true'
         run: python3 -m analyzer.downloader shell --quant "$QUANT_INPUT" >> "$GITHUB_ENV"
 
       - name: Restore GGUF cache (restore-only)
+        if: steps.win.outputs.winner == 'true'
         uses: actions/cache/restore@v4
         with:
           path: models
           key: ${{ env.GGUF_CACHE_KEY }}
 
       - name: Restore llama.cpp cache (restore-only)
+        if: steps.win.outputs.winner == 'true'
         uses: actions/cache/restore@v4
         with:
           path: .cache-llama
-          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v2
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-avx512-v1
 
       # The reviewer App is installed on TWO accounts (sireendrive1 and
       # meraxes89). Without owner/repositories, create-github-app-token
@@ -90,6 +159,7 @@ jobs:
       # (403 on the target repo). Pin to the target repo's owner.
       - name: Resolve target owner/repo
         id: target
+        if: steps.win.outputs.winner == 'true'
         run: |
           echo "owner=${TARGET_REPO%%/*}" >> "$GITHUB_OUTPUT"
           echo "repo=${TARGET_REPO##*/}" >> "$GITHUB_OUTPUT"
@@ -97,6 +167,7 @@ jobs:
       # Fetch step: reviewer token exists only here (and in comment step).
       - name: Mint reviewer token (fetch)
         id: mint-fetch
+        if: steps.win.outputs.winner == 'true'
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ vars.REVIEWER_APP_ID }}
@@ -108,18 +179,21 @@ jobs:
           permission-issues: write
 
       - name: Build Review Packet (locked config, 6500 tokens)
+        if: steps.win.outputs.winner == 'true'
         env:
           GH_TOKEN: ${{ steps.mint-fetch.outputs.token }}
         run: python3 -m analyzer.cli --repo "$TARGET_REPO" --pr "$PR_NUMBER" --out-dir out --budget-tokens 6500
 
       - name: Gate (circuit breaker + cache presence)
         id: gate
+        if: steps.win.outputs.winner == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -m analyzer.gate --repo "$GITHUB_REPOSITORY" --model-file "models/$MODEL_FILE"
 
       - name: Early dedupe (sticky already covers this head SHA)
         id: dedupe
+        if: steps.win.outputs.winner == 'true'
         env:
           GH_TOKEN: ${{ steps.mint-fetch.outputs.token }}
         run: >-
@@ -128,7 +202,7 @@ jobs:
           --bot-login "${{ vars.REVIEWER_BOT_LOGIN }}" --check-only
 
       - name: Run inference (scrubbed env, no token present)
-        if: steps.gate.outputs.enabled == 'true' && steps.dedupe.outputs.duplicate != 'true'
+        if: steps.win.outputs.winner == 'true' && steps.gate.outputs.enabled == 'true' && steps.dedupe.outputs.duplicate != 'true'
         run: >-
           python3 -m analyzer.spike
           --llama-cli .cache-llama/llama-cli
@@ -141,6 +215,7 @@ jobs:
 
       - name: Mint reviewer token (comment)
         id: mint-comment
+        if: steps.win.outputs.winner == 'true'
         uses: actions/create-github-app-token@v2
         with:
           app-id: ${{ vars.REVIEWER_APP_ID }}
@@ -152,7 +227,7 @@ jobs:
           permission-issues: write
 
       - name: Upsert sticky comment (or deterministic fallback)
-        if: steps.dedupe.outputs.duplicate != 'true'
+        if: steps.win.outputs.winner == 'true' && steps.dedupe.outputs.duplicate != 'true'
         env:
           GH_TOKEN: ${{ steps.mint-comment.outputs.token }}
           FALLBACK_STATUS: ${{ steps.gate.outputs.fallback_status }}
@@ -164,7 +239,7 @@ jobs:
           --fallback-status "$FALLBACK_STATUS"
 
       - name: Upload run artifact
-        if: always()
+        if: always() && steps.win.outputs.winner == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: pr-analysis-${{ inputs.pr_number }}-${{ inputs.head_sha }}

@@ -19,9 +19,9 @@ on:
       runner:
         description: Runner label to warm the llama.cpp binary for
         required: true
-        default: ubuntu-24.04-arm
+        default: ubuntu-latest
         type: choice
-        options: [ubuntu-24.04-arm, ubuntu-latest]
+        options: [ubuntu-latest, ubuntu-24.04-arm]
   schedule:
     - cron: "0 3 * * 1"
 
@@ -34,7 +34,7 @@ concurrency:
 
 jobs:
   warm:
-    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       QUANT_INPUT: ${{ inputs.quant }}
@@ -46,6 +46,23 @@ jobs:
 
       - id: arch
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
+
+      - name: Check CPU AVX-512 capability (x86_64 only)
+        id: cpu
+        run: |
+          CPU_NAME=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | xargs || echo "unknown")
+          echo "Host CPU: $CPU_NAME"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            if grep -qw avx512f /proc/cpuinfo; then
+              echo "isa=avx512" >> "$GITHUB_OUTPUT"
+              echo "AVX-512 verified on $CPU_NAME"
+            else
+              echo "::error::Warm runner ($CPU_NAME) does not support AVX-512. Re-run Cache Warm to land on an AVX-512 host."
+              exit 1
+            fi
+          else
+            echo "isa=arm64" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Select pinned model from lock
         run: python3 -m analyzer.downloader shell --quant "${QUANT_INPUT:-Q4_K_M}" >> "$GITHUB_ENV"
@@ -67,7 +84,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .cache-llama
-          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v2
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-${{ steps.cpu.outputs.isa }}-v1
 
       - name: Build llama-cli from pinned tag (cache miss only)
         if: steps.llama-cache.outputs.cache-hit != 'true'
@@ -117,4 +134,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .cache-llama
-          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v2
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-${{ steps.cpu.outputs.isa }}-v1
