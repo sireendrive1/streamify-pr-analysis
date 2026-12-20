@@ -79,12 +79,14 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
 
     cmd = build_command(llama_cli, model, str(prompt_file))
     started = time.monotonic()
+    stderr_text = ""
     status = "OK"
     result: dict = {"summary": "", "risk": "unknown", "risk_rationale": "", "findings": []}
     timings: dict = {}
     try:
         proc = subprocess.run(cmd, env=clean_env(), capture_output=True, text=True,
                               timeout=INFERENCE_TIMEOUT_S)
+        stderr_text = proc.stderr
         timings = parse_timings(proc.stderr)
         (out_dir / "llama-stderr.txt").write_text(proc.stderr[-20000:], encoding="utf-8")
         if proc.returncode != 0:
@@ -110,6 +112,7 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
         "status": status, "elapsed_s": round(elapsed, 1), "timings": timings,
         "runner": runner_label, "quant": quant,
         "accepted": len(validation.accepted), "dropped": len(validation.dropped),
+        "stderr_tail": stderr_text[-2000:],
         "result": result, "comment": comment,
     }
     (out_dir / "spike-result.json").write_text(json.dumps(record, indent=2), encoding="utf-8")

@@ -67,7 +67,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .cache-llama
-          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v1
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v2
 
       - name: Build llama-cli from pinned tag (cache miss only)
         if: steps.llama-cache.outputs.cache-hit != 'true'
@@ -77,6 +77,16 @@ jobs:
           cmake --build .cache-llama-build -j 4 --target llama-cli
           mkdir -p .cache-llama
           cp -a .cache-llama-build/bin/. .cache-llama/
+          # v1 lesson (spike 50649438506): libllama-cli-impl.so lives OUTSIDE
+          # build/bin in this tag — flatten every built .so next to the binary
+          # (its RUNPATH is $ORIGIN), then prove the cached binary runs.
+          find .cache-llama-build -name '*.so*' -exec cp -an {} .cache-llama/ \;
+          if ldd .cache-llama/llama-cli | grep -q 'not found'; then
+            echo "::error::cached llama-cli has missing libraries:"
+            ldd .cache-llama/llama-cli
+            exit 1
+          fi
+          .cache-llama/llama-cli --version || .cache-llama/llama-cli --help > /dev/null
           ls -la .cache-llama/
 
       - name: Save GGUF cache
@@ -93,4 +103,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .cache-llama
-          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v1
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v2

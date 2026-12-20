@@ -67,7 +67,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .cache-llama
-          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v1
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v2
 
       - name: Fail fast on cache miss (run Cache Warm first)
         run: |
