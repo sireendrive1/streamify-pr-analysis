@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from analyzer.comment import find_sticky, upsert_sticky
+from analyzer.comment import check_duplicate, find_sticky, upsert_sticky
 from analyzer.gate import count_recent, decide
 from analyzer.render import MARKER
 
@@ -62,6 +62,13 @@ class CommentTest(unittest.TestCase):
     def test_duplicate_sha_skips(self):
         api = FakeApi(open_pr(), [comment(7, BOT, f"{MARKER}\n<!-- sha:abc123 -->")])
         self.assertEqual(upsert_sticky(api, "o/r", 1, "B", BOT, "abc123"), "skipped-duplicate")
+
+    def test_early_dedupe_before_inference(self):
+        api = FakeApi(open_pr(), [comment(7, BOT, f"{MARKER}\n<!-- sha:abc123 -->")])
+        self.assertTrue(check_duplicate(api, "o/r", 1, BOT, "abc123"))
+        self.assertFalse(check_duplicate(api, "o/r", 1, BOT, "other"))
+        hijack = FakeApi(open_pr(), [comment(7, "user", f"{MARKER}\n<!-- sha:abc123 -->")])
+        self.assertFalse(check_duplicate(hijack, "o/r", 1, BOT, "abc123"))
 
     def test_stale_head_and_closed_skip(self):
         stale = FakeApi(open_pr("different"), [])

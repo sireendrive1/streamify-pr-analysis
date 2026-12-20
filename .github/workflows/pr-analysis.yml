@@ -106,8 +106,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -m analyzer.gate --repo "$GITHUB_REPOSITORY" --model-file "models/$MODEL_FILE"
 
+      - name: Early dedupe (sticky already covers this head SHA)
+        id: dedupe
+        env:
+          GH_TOKEN: ${{ steps.mint-fetch.outputs.token }}
+        run: >-
+          python3 -m analyzer.comment
+          --repo "$TARGET_REPO" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA"
+          --bot-login "${{ vars.REVIEWER_BOT_LOGIN }}" --check-only
+
       - name: Run inference (scrubbed env, no token present)
-        if: steps.gate.outputs.enabled == 'true'
+        if: steps.gate.outputs.enabled == 'true' && steps.dedupe.outputs.duplicate != 'true'
         run: >-
           python3 -m analyzer.spike
           --llama-cli .cache-llama/llama-cli
@@ -129,6 +138,7 @@ jobs:
           permission-issues: write
 
       - name: Upsert sticky comment (or deterministic fallback)
+        if: steps.dedupe.outputs.duplicate != 'true'
         env:
           GH_TOKEN: ${{ steps.mint-comment.outputs.token }}
           FALLBACK_STATUS: ${{ steps.gate.outputs.fallback_status }}
