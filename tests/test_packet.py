@@ -55,6 +55,22 @@ class PacketTest(unittest.TestCase):
         self.assertNotIn("old prose", packet.prompt_text)
         self.assertIn("fun attach", packet.prompt_text)  # enclosing context tier
 
+    def test_fair_packing_no_file_starves(self):
+        # Regression (spike 50654899225): a P0 workflow hunk must not eat
+        # the whole budget and elide the core script change entirely.
+        def big_patch(n, ch):
+            lines = "\n".join("+" + ch * 40 for _ in range(n))
+            return f"@@ -0,0 +1,{n} @@\n{lines}\n"
+        files = [
+            cf(".github/workflows/ci.yml", big_patch(200, "x"), additions=200, deletions=0),
+            cf("scripts/pr_digest.py", big_patch(30, "y"), additions=30, deletions=0),
+        ]
+        packet = build_packet(title="t", body=None, files=files, signals={},
+                              config=PacketConfig(budget_tokens=1800))
+        self.assertIn("scripts/pr_digest.py", packet.shown_lines)
+        self.assertEqual(len(packet.shown_lines["scripts/pr_digest.py"]), 30)
+        self.assertIn("within-file elided", packet.prompt_text)
+
     def test_extract_invariants_filters_sections(self):
         md = "# A\n## Invariants\nkeep\n## Footguns\nkeep2\n## Random\n\ndrop\n"
         out = extract_invariants(md)

@@ -60,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
             "files_changed": len(files),
             "additions": sum(f.additions for f in files),
             "deletions": sum(f.deletions for f in files),
+            "files": [f.path for f in files],
         }
         system_docs = {}
     else:

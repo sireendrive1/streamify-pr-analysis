@@ -100,6 +100,7 @@ class Packet:
 class PacketConfig:
     budget_tokens: int = 6500
     per_file_line_cap: int = 160
+    first_pass_lines: int = 48
     body_cap_chars: int = 1200
 
 
@@ -131,7 +132,10 @@ def build_packet(
     fence = f"untrusted_pr_context_{nonce}"
     tier4 = f"<{fence}>\nTITLE: {title}\nBODY:\n{safe_body}\n</{fence}>"
 
-    # Rank files, then pack Tier 3 hunks into the remaining budget.
+    # Rank files, then pack Tier 3 hunks in TWO passes (fairness fix from
+    # spike 50654899225: greedy packing let one P0 workflow hunk eat the
+    # whole budget and elide scripts/pr_digest.py — the core change).
+    # Pass 1 gives every viable file a first slice; pass 2 deep-fills.
     ranked = sorted(files, key=lambda cf: (file_priority(cf), -cf.churn, cf.path))
     remaining = cfg.budget_tokens - est_tokens(tier1) - est_tokens(tier4) - 600  # prompt reserve
     tier2_parts: list[str] = []
@@ -141,25 +145,54 @@ def build_packet(
     elided_files: list[str] = []
     elided_lines = 0
 
+    viable: list[ChangedFile] = []
     for cf in ranked:
         if file_priority(cf) == 9:
             elided_files.append(cf.path)
             elided_lines += len(cf.lines)
-            continue
+        else:
+            viable.append(cf)
+
+    def line_cost(ln) -> int:
+        return est_tokens(f"L{ln.new_line:04d} {ln.kind}{ln.text}\n") + 1
+
+    visible_by_path: dict[str, list] = {}
+    included: dict[str, list] = {}
+    for cf in viable:  # pass 1: first slice for everyone
         visible = [ln for ln in cf.lines if ln.new_line is not None]
-        shown_here = visible[: cfg.per_file_line_cap]
-        body_text = "\n".join(f"L{ln.new_line:04d} {ln.kind}{ln.text}" for ln in shown_here)
-        block = f"FILE: {cf.path}\n{body_text}"
-        if est_tokens(block) > remaining:
+        visible_by_path[cf.path] = visible
+        take = visible[: cfg.first_pass_lines]
+        cost = est_tokens(f"FILE: {cf.path}\n") + 10 + sum(line_cost(ln) for ln in take)
+        if cost > remaining:
             elided_files.append(cf.path)
             elided_lines += len(visible)
             continue
-        remaining -= est_tokens(block)
-        tier3_parts.append(block)
+        remaining -= cost
+        included[cf.path] = list(take)
+    for cf in viable:  # pass 2: deep-fill packed files up to the per-file cap
+        if cf.path not in included:
+            continue
+        start = len(included[cf.path])
+        room = max(0, cfg.per_file_line_cap - start)
+        for ln in visible_by_path[cf.path][start:start + room]:
+            cost = line_cost(ln)
+            if cost > remaining:
+                break
+            remaining -= cost
+            included[cf.path].append(ln)
+
+    for cf in viable:
+        if cf.path not in included:
+            continue
+        shown_here = included[cf.path]
+        visible = visible_by_path[cf.path]
+        body_lines = [f"L{ln.new_line:04d} {ln.kind}{ln.text}" for ln in shown_here]
+        if len(shown_here) < len(visible):
+            body_lines.append(f"[within-file elided: {len(visible) - len(shown_here)} lines not shown]")
+            elided_lines += len(visible) - len(shown_here)
+        tier3_parts.append(f"FILE: {cf.path}\n" + "\n".join(body_lines))
         valid_lines[cf.path] = compress_ranges([ln.new_line for ln in shown_here if ln.new_line])
         shown[cf.path] = {ln.new_line: ln.text for ln in shown_here if ln.new_line is not None}
-        if len(visible) > len(shown_here):
-            elided_lines += len(visible) - len(shown_here)
         content = base_contents.get(cf.path)
         if content and shown_here:
             ctx = enclosing_context(content, shown_here[0].new_line or 1)
