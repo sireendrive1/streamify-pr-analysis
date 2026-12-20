@@ -69,6 +69,18 @@ class ValidateTest(unittest.TestCase):
         self.assertIn("core/player/Player.kt:42", body)
         self.assertIn("2 ungrounded", body)
 
+    def test_render_coverage_disclosure(self):
+        md = render_comment(
+            {"summary": "s", "risk": "low", "risk_rationale": "r", "findings": []},
+            model_label="m", head_sha="deadbeef",
+            elided_files=["a/b/Test.kt", "ui/Layout.kt"],
+            total_files=10, reviewed_files=8, prompt_tokens=4200,
+        )
+        self.assertIn("reviewed `8/10` files", md)
+        self.assertIn("4200 tok", md)
+        self.assertIn("<details><summary>Unreviewed / elided files (2)</summary>", md)
+        self.assertIn("`a/b/Test.kt`", md)
+
 
 if __name__ == "__main__":
     unittest.main()

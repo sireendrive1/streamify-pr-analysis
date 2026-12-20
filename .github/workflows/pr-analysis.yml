@@ -178,11 +178,11 @@ jobs:
           permission-pull-requests: write
           permission-issues: write
 
-      - name: Build Review Packet (locked config, 6500 tokens)
+      - name: Build Review Packet (locked config, 5000 tokens)
         if: steps.win.outputs.winner == 'true'
         env:
           GH_TOKEN: ${{ steps.mint-fetch.outputs.token }}
-        run: python3 -m analyzer.cli --repo "$TARGET_REPO" --pr "$PR_NUMBER" --out-dir out --budget-tokens 6500
+        run: python3 -m analyzer.cli --repo "$TARGET_REPO" --pr "$PR_NUMBER" --out-dir out --budget-tokens 5000
 
       - name: Gate (circuit breaker + cache presence)
         id: gate
@@ -204,14 +204,14 @@ jobs:
       - name: Run inference (scrubbed env, no token present)
         if: steps.win.outputs.winner == 'true' && steps.gate.outputs.enabled == 'true' && steps.dedupe.outputs.duplicate != 'true'
         run: >-
-          python3 -m analyzer.spike
+          python3 -u -m analyzer.spike
           --llama-cli .cache-llama/llama-cli
           --model "models/$MODEL_FILE"
           --packet-md out/packet.md --packet-json out/packet.json
           --out-dir spike-out
           --runner-label ubuntu-latest --quant "$MODEL_QUANT"
           --head-sha "$HEAD_SHA"
-          --n-predict 1050 --reasoning-budget 400
+          --stream
 
       - name: Mint reviewer token (comment)
         id: mint-comment

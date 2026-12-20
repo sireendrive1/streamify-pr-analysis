@@ -90,7 +90,7 @@ jobs:
         if: steps.llama-cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch v1.2.0 https://github.com/ggml-org/llama.cpp .cache-llama-src
-          cmake -S .cache-llama-src -B .cache-llama-build -DCMAKE_BUILD_TYPE=Release
+          cmake -S .cache-llama-src -B .cache-llama-build -DCMAKE_BUILD_TYPE=Release -DGGML_AMX_TILE=OFF
           cmake --build .cache-llama-build -j 4 --target llama-cli
           mkdir -p .cache-llama
           cp -a .cache-llama-build/bin/. .cache-llama/

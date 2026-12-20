@@ -37,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fixture", default="", help="Offline fixture JSON instead of API fetch.")
     ap.add_argument("--out-dir", default="out")
     ap.add_argument("--max-base-files", type=int, default=8, help="Changed files whose base version to fetch for context.")
-    ap.add_argument("--budget-tokens", type=int, default=6500, help="Review Packet token budget (spike A/B axis).")
+    ap.add_argument("--budget-tokens", type=int, default=5000, help="Review Packet token budget (spike A/B axis).")
     args = ap.parse_args(argv)
 
     base_contents: dict[str, str] = {}
@@ -79,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
         "shown_lines": {p: {str(k): v for k, v in lines.items()} for p, lines in packet.shown_lines.items()},
         "elided_files": packet.elided_files,
         "elided_line_count": packet.elided_line_count,
+        "total_files": packet.total_files,
         "budget_tokens": packet.est_tokens,
         "nonce": packet.nonce,
     }, indent=2), encoding="utf-8")

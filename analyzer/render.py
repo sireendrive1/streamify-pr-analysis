@@ -21,7 +21,11 @@ def sanitize_text(text: object) -> str:
 
 def render_comment(result: dict, *, dropped_count: int = 0,
                    model_label: str = "unknown", head_sha: str = "",
-                   fallback_status: str | None = None) -> str:
+                   fallback_status: str | None = None,
+                   elided_files: list[str] | None = None,
+                   total_files: int = 0,
+                   reviewed_files: int = 0,
+                   prompt_tokens: int = 0) -> str:
     lines = [MARKER, f"<!-- sha:{head_sha} -->", "### AI PR Review (advisory)", ""]
     if fallback_status:
         lines.append(f"AI analysis unavailable: `{fallback_status}`. Deterministic digest below applies.")
@@ -43,6 +47,23 @@ def render_comment(result: dict, *, dropped_count: int = 0,
         lines.append("")
     else:
         lines.append("No findings above the bar for this diff.")
+        lines.append("")
+    elided = elided_files or []
+    if elided:
+        tot = total_files or (reviewed_files + len(elided))
+        tok_part = f", {prompt_tokens} tok" if prompt_tokens else ""
+        lines.append(
+            f"**Coverage:** reviewed `{reviewed_files}/{tot}` files (high-risk hunks{tok_part}); "
+            f"`{len(elided)}` elided."
+        )
+        lines.append(f"<details><summary>Unreviewed / elided files ({len(elided)})</summary>")
+        lines.append("")
+        for p in elided[:80]:
+            lines.append(f"- `{sanitize_text(p)}`")
+        if len(elided) > 80:
+            lines.append(f"- _…and {len(elided) - 80} more_")
+        lines.append("")
+        lines.append("</details>")
         lines.append("")
     lines.append(
         f"_Model `{model_label}` · head `{head_sha[:12]}`"

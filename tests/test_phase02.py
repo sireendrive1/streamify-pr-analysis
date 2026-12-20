@@ -8,7 +8,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from analyzer.downloader import load_lock, select_quant, sha256_file, shell_lines, verify_file
-from analyzer.spike import build_command, clean_env, extract_json, normalize_risk, parse_timings, run_spike
+from analyzer.spike import (
+    build_command, choose_mode, clean_env, compute_ctx,
+    extract_json, normalize_risk, parse_timings, run_spike,
+)
 
 
 class Phase02Test(unittest.TestCase):
@@ -33,9 +36,24 @@ class Phase02Test(unittest.TestCase):
                 verify_file(p, {"size": 3, "sha256": "0" * 64})
 
     def test_command_and_clean_env(self):
-        cmd = build_command("llama-cli", "m.gguf", "prompt.txt")
-        for flag in ("--no-mmproj", "--reasoning-budget", "400", "--flash-attn", "on", "-ctk", "q8_0", "-n", "1050"):
-            self.assertIn(flag, cmd)
+        cmd_think = build_command("llama-cli", "m.gguf", "prompt.txt")
+        for flag in ("--no-mmproj", "--reasoning-budget", "180", "--flash-attn", "on",
+                     "-ctk", "q8_0", "-n", "750", "--min-p", "0.0", "--poll", "0",
+                     "--presence-penalty", "0.5", "--temp", "0.6"):
+            self.assertIn(flag, cmd_think)
+        self.assertNotIn("--json-schema-file", cmd_think)
+
+        cmd_xl = build_command("llama-cli", "m.gguf", "prompt.txt",
+                               thinking=False, json_schema_file="schema.json", ctx=6144)
+        self.assertIn("--chat-template-kwargs", cmd_xl)
+        self.assertIn('{"enable_thinking":false}', cmd_xl)
+        self.assertIn("--json-schema-file", cmd_xl)
+        self.assertNotIn("--reasoning-budget", cmd_xl)
+        self.assertIn("6144", cmd_xl)
+
+        self.assertEqual(choose_mode(2000), (True, 180))
+        self.assertEqual(choose_mode(4500), (False, 0))
+        self.assertEqual(compute_ctx(4500, 750), 5632)
         self.assertEqual(clean_env(), {"PATH": "/usr/bin:/bin"})
         self.assertEqual(clean_env("/tmp/x/llama-cli"),
                          {"PATH": "/usr/bin:/bin", "LD_LIBRARY_PATH": "/tmp/x"})

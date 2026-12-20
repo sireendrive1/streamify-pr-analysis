@@ -6,6 +6,7 @@ a VALID_LINES manifest of exactly the lines shown, and elision markers.
 """
 from __future__ import annotations
 
+import math
 import re
 import secrets
 from dataclasses import dataclass, field
@@ -22,8 +23,14 @@ SIG_RE = re.compile(r"^\s{0,4}((public|private|internal|protected|open|final|abs
 INVARIANT_HEADING_RE = re.compile(r"invariant|concurrency|lifecycle|constraint|current truth|footgun", re.I)
 
 
+# Code diffs (punctuation, indentation, line numbers) tokenize at ~2.7-3.2
+# chars/token on Qwen3.5, NOT 4 chars/token. Using 2.8 avoids silently
+# overflowing the real token budget (PR #714: 26.6 KB leaked to ~9.5k tok).
+CHARS_PER_TOKEN = 2.8
+
+
 def est_tokens(text: str) -> int:
-    return -(-len(text) // 4)  # ceil(len/4); rough budget accounting only
+    return math.ceil(len(text) / CHARS_PER_TOKEN) if text else 0
 
 
 def compress_ranges(lines: list[int]) -> list[list[int]]:
@@ -94,11 +101,12 @@ class Packet:
     elided_line_count: int
     est_tokens: int
     nonce: str
+    total_files: int = 0
 
 
 @dataclass
 class PacketConfig:
-    budget_tokens: int = 6500
+    budget_tokens: int = 5000
     per_file_line_cap: int = 160
     first_pass_lines: int = 48
     body_cap_chars: int = 1200
@@ -244,4 +252,5 @@ def build_packet(
         elided_line_count=elided_lines,
         est_tokens=est_tokens(prompt_text),
         nonce=nonce,
+        total_files=len(files),
     )

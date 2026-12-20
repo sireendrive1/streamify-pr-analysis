@@ -66,7 +66,7 @@ class PacketTest(unittest.TestCase):
             cf("scripts/pr_digest.py", big_patch(30, "y"), additions=30, deletions=0),
         ]
         packet = build_packet(title="t", body=None, files=files, signals={},
-                              config=PacketConfig(budget_tokens=1800))
+                              config=PacketConfig(budget_tokens=2200))
         self.assertIn("scripts/pr_digest.py", packet.shown_lines)
         self.assertEqual(len(packet.shown_lines["scripts/pr_digest.py"]), 30)
         self.assertIn("within-file elided", packet.prompt_text)
