@@ -44,6 +44,6 @@ git remote add origin "https://github.com/$OWNER/$REPO_NAME.git"
 
 TMP_GH="$(mktemp -d)"
 trap 'rm -rf "$TMP_GH"' EXIT
-printf '%s' "$GH_TOKEN" | GH_CONFIG_DIR="$TMP_GH" gh auth login --hostname github.com --git-protocol https --with-token
-GH_CONFIG_DIR="$TMP_GH" git push -u origin main
+printf '%s' "$GH_TOKEN" | env -u GH_TOKEN GH_CONFIG_DIR="$TMP_GH" gh auth login --hostname github.com --git-protocol https --with-token
+env -u GH_TOKEN GH_CONFIG_DIR="$TMP_GH" git push -u origin main
 echo "pushed to https://github.com/$OWNER/$REPO_NAME"
