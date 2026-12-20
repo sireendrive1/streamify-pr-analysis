@@ -44,6 +44,18 @@ class Phase02Test(unittest.TestCase):
         out = extract_json("<think>draft reasoning</think>\n```json\n{\"summary\": \"ok\"}\n```")
         self.assertEqual(out["summary"], "ok")
 
+    def test_extract_json_handles_llama_cli_interactive_output(self):
+        # Shape captured from real spike run 50652469500 (PR #700).
+        raw = ("banner stuff signals: {'files_changed': 2}\n"
+               "[Start thinking]\nverbose reasoning {not json}\n[End thinking]\n"
+               '{"summary": "real", "risk": "low", "findings": []}\n'
+               "[ Prompt: 33.0 t/s | Generation: 11.5 t/s ]\n> \nExiting...\n")
+        out = extract_json(raw)
+        self.assertEqual(out["summary"], "real")
+        t = parse_timings(raw)
+        self.assertEqual(t["prefill"]["tps"], 33.0)
+        self.assertEqual(t["decode"]["tps"], 11.5)
+
     def test_parse_timings(self):
         stderr = ("llama_perf_context_print: prompt eval time = 85000.00 ms / 6500 tokens (76.47 tokens per second)\n"
                   "llama_perf_context_print:        eval time = 65000.00 ms / 950 tokens (14.62 tokens per second)\n")

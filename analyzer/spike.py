@@ -49,11 +49,33 @@ def build_command(llama_cli: str, model: str, prompt_file: str, *,
 
 
 def extract_json(text: str) -> dict:
+    """Extract the model's JSON object from llama-cli interactive output.
+
+    v1.2.0's llama-cli wraps generation in a banner, an echoed prompt,
+    `[Start thinking]…[End thinking]` blocks, and a timings footer —
+    none of which are JSON. Strategy: drop thinking blocks (both tag
+    styles), then raw_decode candidate objects and prefer one that
+    actually looks like our schema (has summary/findings keys).
+    """
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        raise ValueError("no JSON object in model output")
-    return json.loads(text[start:end + 1])
+    text = re.sub(r"\[Start thinking\].*?\[End thinking\]", "", text, flags=re.S)
+    decoder = json.JSONDecoder()
+    fallback: dict | None = None
+    idx = text.find("{")
+    while idx >= 0:
+        try:
+            obj, _ = decoder.raw_decode(text[idx:])
+        except json.JSONDecodeError:
+            idx = text.find("{", idx + 1)
+            continue
+        if isinstance(obj, dict):
+            if "summary" in obj or "findings" in obj:
+                return obj
+            fallback = fallback or obj
+        idx = text.find("{", idx + 1)
+    if fallback is not None:
+        return fallback
+    raise ValueError("no JSON object in model output")
 
 
 TIMING_RE = re.compile(r"([0-9.]+)\s*ms\s*/\s*(\d+)\s*tokens\s*\(([0-9.]+)\s*tokens per second\)")
@@ -61,6 +83,12 @@ TIMING_RE = re.compile(r"([0-9.]+)\s*ms\s*/\s*(\d+)\s*tokens\s*\(([0-9.]+)\s*tok
 
 def parse_timings(stderr: str) -> dict:
     out: dict = {}
+    # llama-cli interactive footer (goes to stdout in v1.2.0):
+    # "[ Prompt: 33.0 t/s | Generation: 11.5 t/s ]"
+    m = re.search(r"\[\s*Prompt:\s*([0-9.]+)\s*t/s\s*\|\s*Generation:\s*([0-9.]+)\s*t/s\s*\]", stderr)
+    if m:
+        out["prefill"] = {"tps": float(m.group(1))}
+        out["decode"] = {"tps": float(m.group(2))}
     for line in stderr.splitlines():
         m = TIMING_RE.search(line)
         if not m:
@@ -100,7 +128,7 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
                               timeout=timeout_s)
         stderr_text = proc.stderr or ""
         stdout_text = proc.stdout or ""
-        timings = parse_timings(stderr_text)
+        timings = parse_timings(stdout_text + "\n" + stderr_text)
         if proc.returncode != 0:
             status = f"FALLBACK:LLAMA_EXIT_{proc.returncode}"
         else:
@@ -114,7 +142,7 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
         status = "FALLBACK:INFERENCE_TIMEOUT"
         stderr_text = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         stdout_text = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        timings = parse_timings(stderr_text)
+        timings = parse_timings(stdout_text + "\n" + stderr_text)
     (out_dir / "llama-stderr.txt").write_text(stderr_text[-20000:], encoding="utf-8")
     (out_dir / "llama-stdout.txt").write_text(stdout_text[-20000:], encoding="utf-8")
     elapsed = time.monotonic() - started
