@@ -84,6 +84,16 @@ jobs:
           path: .cache-llama
           key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-v2
 
+      # The reviewer App is installed on TWO accounts (sireendrive1 and
+      # meraxes89). Without owner/repositories, create-github-app-token
+      # picks the first installation and writes to the wrong account
+      # (403 on the target repo). Pin to the target repo's owner.
+      - name: Resolve target owner/repo
+        id: target
+        run: |
+          echo "owner=${TARGET_REPO%%/*}" >> "$GITHUB_OUTPUT"
+          echo "repo=${TARGET_REPO##*/}" >> "$GITHUB_OUTPUT"
+
       # Fetch step: reviewer token exists only here (and in comment step).
       - name: Mint reviewer token (fetch)
         id: mint-fetch
@@ -91,6 +101,8 @@ jobs:
         with:
           app-id: ${{ vars.REVIEWER_APP_ID }}
           private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.repo }}
           permission-contents: read
           permission-pull-requests: write
           permission-issues: write
@@ -133,6 +145,8 @@ jobs:
         with:
           app-id: ${{ vars.REVIEWER_APP_ID }}
           private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.repo }}
           permission-contents: read
           permission-pull-requests: write
           permission-issues: write
