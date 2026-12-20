@@ -34,7 +34,7 @@ class Phase02Test(unittest.TestCase):
 
     def test_command_and_clean_env(self):
         cmd = build_command("llama-cli", "m.gguf", "prompt.txt")
-        for flag in ("--no-mmproj", "--reasoning-budget", "400", "-fa", "-ctk", "q8_0", "-n", "1050"):
+        for flag in ("--no-mmproj", "--reasoning-budget", "400", "--flash-attn", "on", "-ctk", "q8_0", "-n", "1050"):
             self.assertIn(flag, cmd)
         self.assertEqual(clean_env(), {"PATH": "/usr/bin:/bin"})
         self.assertEqual(clean_env("/tmp/x/llama-cli"),

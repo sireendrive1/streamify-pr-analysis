@@ -42,7 +42,7 @@ def build_command(llama_cli: str, model: str, prompt_file: str, *,
         "-n", str(n_predict),
         "--reasoning-budget", str(reasoning_budget),
         "-t", str(threads), "-c", str(ctx),
-        "-fa", "-ctk", "q8_0", "-ctv", "q8_0",
+        "--flash-attn", "on", "-ctk", "q8_0", "-ctv", "q8_0",
         "--batch-size", "512", "--ubatch-size", "512",
         "--temp", "0.2",
     ]
