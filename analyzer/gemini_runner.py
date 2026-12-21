@@ -506,7 +506,7 @@ def main(argv: list[str] | None = None) -> int:
         _write_gh_output(False, "NO_GEMINI_KEY", args.primary_model, args.lite_model)
         return 0
 
-    from .gemini_pool import GeminiPool
+    from .gemini_pool import GeminiClient, GeminiPool
 
     try:
         clients = [
