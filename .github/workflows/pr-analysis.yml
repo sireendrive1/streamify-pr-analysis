@@ -213,23 +213,24 @@ jobs:
         if: steps.key.outputs.present == 'true'
         uses: actions/cache/restore@v4
         with:
-          path: gemini-cache
+          path: gemini-out
           key: gemini-result-${{ steps.hash.outputs.packet_hash }}
 
       - name: Stage cached result
         id: stage
         if: steps.key.outputs.present == 'true' && steps.resultcache.outputs.cache-hit == 'true'
         run: |
-          mkdir -p gemini-out
-          cp -r gemini-cache/shard-results gemini-out/
-          cp -r gemini-cache/critic-out gemini-out/
-          if [ -f gemini-cache/telemetry.json ]; then cp gemini-cache/telemetry.json gemini-out/; fi
-          echo "cache_hit=true" >> "$GITHUB_OUTPUT"
-          echo "Gemini result cache HIT (packet ${{ steps.hash.outputs.packet_hash }}) — 0 RPD spent." >> "$GITHUB_STEP_SUMMARY"
+          if [ -d gemini-out/shard-results ] && [ -f gemini-out/critic-out/critic-result.json ]; then
+            echo "cache_hit=true" >> "$GITHUB_OUTPUT"
+            echo "Gemini result cache HIT (packet ${{ steps.hash.outputs.packet_hash }}) — 0 RPD spent." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "cache_hit=false" >> "$GITHUB_OUTPUT"
+            echo "Gemini cache entry incomplete — re-running."
+          fi
 
       - name: Run Gemini review + Lite adjudication (no GitHub token in scope)
         id: gemini
-        if: steps.key.outputs.present == 'true' && steps.resultcache.outputs.cache-hit != 'true'
+        if: steps.key.outputs.present == 'true' && steps.stage.outputs.cache_hit != 'true'
         env:
           GEMINI_API_KEY_1: ${{ secrets.GEMINI_API_KEY_1 }}
           GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
@@ -290,7 +291,7 @@ jobs:
           retention-days: 7
 
       - name: Save Gemini result cache
-        if: steps.result.outputs.ok == 'true' && steps.resultcache.outputs.cache-hit != 'true'
+        if: steps.result.outputs.ok == 'true' && steps.stage.outputs.cache_hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: gemini-out
@@ -353,7 +354,7 @@ jobs:
           name: shard-plan-${{ inputs.pr_number }}-${{ inputs.head_sha }}
           path: plan
 
-      - name: Mint reviewer token (fetch)
+      - name: Mint reviewer token (fetch, read-only)
         id: mint-fetch
         if: steps.key.outputs.present == 'true'
         uses: actions/create-github-app-token@v2
@@ -363,8 +364,6 @@ jobs:
           owner: ${{ needs.plan.outputs.owner }}
           repositories: ${{ needs.plan.outputs.repo }}
           permission-contents: read
-          permission-pull-requests: write
-          permission-issues: write
 
       - name: Build Review Packets (all shards, <= 3500 tok each)
         if: steps.key.outputs.present == 'true'
@@ -567,7 +566,7 @@ jobs:
           path: .cache-llama
           key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-avx512-vnni-bf16-v1
 
-      - name: Mint reviewer token (fetch)
+      - name: Mint reviewer token (fetch, read-only)
         id: mint-fetch
         if: steps.win.outputs.winner == 'true'
         uses: actions/create-github-app-token@v2
@@ -577,8 +576,6 @@ jobs:
           owner: ${{ needs.plan.outputs.owner }}
           repositories: ${{ needs.plan.outputs.repo }}
           permission-contents: read
-          permission-pull-requests: write
-          permission-issues: write
 
       - name: Build Review Packet for assigned shard
         if: steps.win.outputs.winner == 'true'
@@ -808,11 +805,19 @@ jobs:
           if [ -f critic/critic-result.json ]; then
             CRITIC_ARG="--critic-json critic/critic-result.json"
           fi
+          FB_STATUS="NO_AVX512_RUNNER"
+          if [ "${{ needs.plan.result }}" != "success" ]; then
+            FB_STATUS="PLAN_FAILED"
+          elif [ "${{ needs.analyze.result }}" = "failure" ]; then
+            FB_STATUS="ANALYZE_FAILED"
+          elif [ "${{ needs.analyze.result }}" = "cancelled" ]; then
+            FB_STATUS="ANALYZE_CANCELLED"
+          fi
           python3 -m analyzer.merge \
             --input-dir shard-results $PLAN_ARG $CRITIC_ARG \
             --out-dir merged \
             --head-sha "$HEAD_SHA" \
-            --fallback-status "NO_AVX512_RUNNER"
+            --fallback-status "$FB_STATUS"
 
       - name: Mint reviewer token (comment)
         id: mint-comment

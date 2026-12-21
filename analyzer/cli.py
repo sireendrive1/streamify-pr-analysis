@@ -100,6 +100,11 @@ def main(argv: list[str] | None = None) -> int:
             systems_md = client.get_file_at_ref("docs/SYSTEMS.md", base_sha) if base_sha else None
             if systems_md:
                 system_docs = {"SYSTEMS.md": systems_md}
+        elif args.plan_only and head_sha:
+            for cf in files[: args.max_base_files]:
+                content = client.get_file_at_ref(cf.path, head_sha)
+                if content:
+                    head_contents[cf.path] = content
         title, body = pr.get("title", ""), pr.get("body")
         signals = {
             "files_changed": len(files),
@@ -117,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.plan_only:
         plan = build_shard_plan(
             files, max_shards=args.max_shards,
-            title=title, head_contents=base_contents,
+            title=title, head_contents=head_contents or base_contents,
         )
         classification = classify_pr(files, pr_meta)
         plan["pr_class"] = classification["pr_class"]

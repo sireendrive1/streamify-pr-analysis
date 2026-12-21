@@ -42,8 +42,13 @@ jobs:
   warm:
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        role: ${{ fromJSON(github.event_name == 'schedule' && '["map","critic"]' || format('["{0}"]', inputs.role || 'map')) }}
     env:
-      ROLE_INPUT: ${{ inputs.role }}
+      ROLE_INPUT: ${{ matrix.role }}
       QUANT_INPUT: ${{ inputs.quant }}
     steps:
       - uses: actions/checkout@v4
