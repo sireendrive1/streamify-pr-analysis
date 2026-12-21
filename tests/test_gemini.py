@@ -321,6 +321,10 @@ class TestGeminiPipeline(unittest.TestCase):
             with self.assertRaises(GeminiError) as ctx:
                 self._run(td, opener, budget_tokens=50_000)
             self.assertEqual(ctx.exception.reason, "GEMINI_NO_GROUNDED")
+            telemetry = json.loads((Path(td) / "out" / "telemetry.json").read_text())
+            self.assertEqual(telemetry["status"], "FALLBACK")
+            self.assertEqual(telemetry["fallback_reason"], "GEMINI_NO_GROUNDED")
+            self.assertEqual(telemetry["validation"], {"raw": 1, "accepted": 0, "dropped": 1})
 
 
 if __name__ == "__main__":

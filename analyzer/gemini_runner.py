@@ -44,6 +44,7 @@ DEFAULT_PRIMARY_MODEL = "gemini-3.8-flash"
 DEFAULT_LITE_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_TIMEOUT_S = 60
 DEFAULT_DEADLINE_S = 150.0
+DEFAULT_PRIMARY_DEADLINE_S = 15.0
 TRIVIAL_TOKEN_THRESHOLD = 20_000
 
 
@@ -153,6 +154,26 @@ def run_gemini_pipeline(
     critic_out_root.mkdir(parents=True, exist_ok=True)
 
     telemetry: list[dict] = []
+    validation_totals = {"raw": 0, "accepted": 0, "dropped": 0}
+    shard_records: list[dict] = []
+    packet_hashes: list[str] = []
+    primary_models_used: list[str] = []
+
+    def _write_telemetry(status: str, fallback_reason: str = "") -> None:
+        payload = {
+            "status": status,
+            "fallback_reason": fallback_reason or None,
+            "calls": telemetry,
+            "pool": pool.stats(),
+            "packet_hashes": packet_hashes,
+            "prompt_version": PROMPT_VERSION,
+            "primary_models_used": primary_models_used,
+            "validation": dict(validation_totals),
+        }
+        (out_dir / "telemetry.json").write_text(
+            json.dumps(payload, indent=2),
+            encoding="utf-8",
+        )
 
     def _gen(*, stage: str, model: str, system: str, user: str, thinking: str,
              schema: dict, seed: str, max_output_tokens: int = 8192,
@@ -177,6 +198,7 @@ def run_gemini_pipeline(
                 "error": exc.reason, "daily": exc.daily, "per_minute": exc.per_minute,
                 "latency_s": round(time.monotonic() - started, 2),
             })
+            _write_telemetry("FALLBACK", exc.reason)
             raise
         telemetry.append({
             "stage": stage, "model": model, "slot": slot + 1,
@@ -191,9 +213,6 @@ def run_gemini_pipeline(
         return f"{pt_date}:{pr_number}:{shard_index}"
 
     primary_s = 0.0
-    shard_records: list[dict] = []
-    packet_hashes: list[str] = []
-    primary_models_used: list[str] = []
     all_trivial = True
     shown_union: dict[str, dict[int, str]] = {}
 
@@ -224,7 +243,7 @@ def run_gemini_pipeline(
                 stage="primary", model=primary_model, system=review_system,
                 user=packet_md, thinking=thinking_level,
                 schema=REVIEW_SCHEMA_GEMINI, seed=_seed(shard_index),
-                fail_fast=True, per_call_deadline_s=45.0,
+                fail_fast=True, per_call_deadline_s=DEFAULT_PRIMARY_DEADLINE_S,
             )
         except GeminiError as exc:
             # Daily-exhausted / 503-overloaded / deadline on the top model
@@ -261,11 +280,13 @@ def run_gemini_pipeline(
                 try:
                     result = _parse_json_text(content)
                 except Exception as exc2:
+                    _write_telemetry("FALLBACK", "GEMINI_BAD_JSON")
                     raise GeminiError(
                         "GEMINI_BAD_JSON",
                         f"shard {shard_index}: {exc2}; snippet={content[:200]!r}",
                     ) from exc2
             else:
+                _write_telemetry("FALLBACK", "GEMINI_BAD_JSON")
                 raise GeminiError(
                     "GEMINI_BAD_JSON",
                     f"shard {shard_index}: unparseable primary output; snippet={content[:200]!r}",
@@ -274,6 +295,7 @@ def run_gemini_pipeline(
 
         result["risk"] = normalize_risk(result.get("risk"))
         if result.get("risk") not in ("low", "medium", "high"):
+            _write_telemetry("FALLBACK", "GEMINI_BAD_RISK")
             raise GeminiError("GEMINI_BAD_RISK", str(result.get("risk")))
 
         packet_hashes.append(compute_packet_hash(
@@ -283,8 +305,24 @@ def run_gemini_pipeline(
         primary_models_used.append(used_model)
 
         raw_candidates = result.get("candidates") if "candidates" in result else result.get("findings")
+        raw_count = len(raw_candidates) if isinstance(raw_candidates, list) else 0
         file_facts = [str(x).strip() for x in (result.get("file_facts") or []) if str(x).strip()]
         validation = validate_findings(raw_candidates, shown)
+        validation_totals["raw"] += raw_count
+        validation_totals["accepted"] += len(validation.accepted)
+        validation_totals["dropped"] += len(validation.dropped)
+        if stream:
+            print(
+                f"[gemini] validate shard={shard_index} model={used_model} "
+                f"raw={raw_count} accepted={len(validation.accepted)} "
+                f"dropped={len(validation.dropped)} trivial={all_trivial}",
+                flush=True,
+            )
+            if validation.dropped:
+                reasons = ", ".join(
+                    str(d.get("reason") or "?") for d in validation.dropped[:5]
+                )
+                print(f"[gemini] dropped reasons: {reasons}", flush=True)
         model_label = f"Gemini ({used_model})"
         summary_text = result.get("summary") or "\n".join(f"- {ff}" for ff in file_facts[:5])
         comment = render_comment(
@@ -343,6 +381,7 @@ def run_gemini_pipeline(
 
     # ok gate: zero grounded candidates on a non-trivial diff is not trustworthy.
     if grounded_total == 0 and not all_trivial:
+        _write_telemetry("FALLBACK", "GEMINI_NO_GROUNDED")
         raise GeminiError(
             "GEMINI_NO_GROUNDED",
             "no candidate survived grounding on a non-trivial diff; falling through",
@@ -438,16 +477,7 @@ def run_gemini_pipeline(
     (critic_out_root / "critic-result.json").write_text(
         json.dumps(critic_payload, indent=2), encoding="utf-8"
     )
-    (out_dir / "telemetry.json").write_text(
-        json.dumps({
-            "calls": telemetry,
-            "pool": pool.stats(),
-            "packet_hashes": packet_hashes,
-            "prompt_version": PROMPT_VERSION,
-            "primary_models_used": primary_models_used,
-        }, indent=2),
-        encoding="utf-8",
-    )
+    _write_telemetry("OK")
 
     return {
         "status": "OK",
