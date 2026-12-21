@@ -124,10 +124,125 @@ jobs:
           path: out/shard-plan.json
           retention-days: 1
 
-  analyze:
-    name: "Analyze (probe ${{ matrix.probe }})"
+  groq:
+    name: "Groq fast lane (fallback: AVX-512)"
     needs: plan
     if: needs.plan.outputs.duplicate != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      ok: ${{ steps.result.outputs.ok }}
+      reason: ${{ steps.result.outputs.reason }}
+    env:
+      TARGET_REPO: ${{ inputs.target_repo }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      HEAD_SHA: ${{ inputs.head_sha }}
+      SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
+    steps:
+      - name: Check GROQ_API_KEY availability
+        id: key
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          if [ -n "${GROQ_API_KEY:-}" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "GROQ_API_KEY detected — running Groq fast lane."
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "GROQ_API_KEY not set — falling back to AVX-512."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.present == 'true'
+      - uses: actions/setup-python@v5
+        if: steps.key.outputs.present == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Download shard plan
+        if: steps.key.outputs.present == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: shard-plan-${{ inputs.pr_number }}-${{ inputs.head_sha }}
+          path: plan
+
+      - name: Mint reviewer token (fetch)
+        id: mint-fetch
+        if: steps.key.outputs.present == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          owner: ${{ needs.plan.outputs.owner }}
+          repositories: ${{ needs.plan.outputs.repo }}
+          permission-contents: read
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Build Review Packets (all shards, <= 3500 tok each)
+        if: steps.key.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ steps.mint-fetch.outputs.token }}
+        run: |
+          COUNT="${SHARD_COUNT:-1}"
+          for i in $(seq 0 $((COUNT - 1))); do
+            python3 -m analyzer.cli \
+              --repo "$TARGET_REPO" --pr "$PR_NUMBER" \
+              --out-dir "packets/shard-$i" \
+              --budget-tokens 3500 \
+              --shard-plan plan/shard-plan.json --shard-index "$i"
+          done
+
+      - name: Run Groq Map -> Critic -> Reduce (no GitHub token in scope)
+        id: groq
+        if: steps.key.outputs.present == 'true'
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_MAP_MODEL: ${{ vars.GROQ_MAP_MODEL }}
+          GROQ_CRITIC_MODEL: ${{ vars.GROQ_CRITIC_MODEL }}
+        run: >-
+          python3 -u -m analyzer.groq_runner
+          --packets-dir packets
+          --out-dir groq-out
+          --head-sha "$HEAD_SHA"
+          --stream
+
+      - name: Record Groq lane outcome
+        id: result
+        if: always()
+        run: |
+          if [ "${{ steps.groq.outputs.ok }}" = "true" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "reason=OK" >> "$GITHUB_OUTPUT"
+            echo "Groq fast lane succeeded (\`${{ steps.groq.outputs.map_model }}\` + \`${{ steps.groq.outputs.critic_model }}\`) — skipping AVX-512." >> "$GITHUB_STEP_SUMMARY"
+          else
+            REASON="${{ steps.groq.outputs.reason }}"
+            [ -n "$REASON" ] || REASON="NO_GROQ_KEY"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "reason=$REASON" >> "$GITHUB_OUTPUT"
+            echo "Groq fast lane skipped/failed (\`$REASON\`) — falling back to AVX-512." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Groq shard results
+        if: steps.groq.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-result-groq
+          path: groq-out/shard-results/**
+          retention-days: 7
+
+      - name: Upload Groq critic result
+        if: steps.groq.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: critic-result
+          path: groq-out/critic-out/critic-result.json
+          retention-days: 7
+
+  analyze:
+    name: "Analyze (probe ${{ matrix.probe }})"
+    needs: [plan, groq]
+    if: needs.plan.outputs.duplicate != 'true' && needs.groq.outputs.ok != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     strategy:
@@ -315,8 +430,8 @@ jobs:
 
   critic:
     name: "Critic & Reduce (probe ${{ matrix.probe }})"
-    needs: [plan, analyze]
-    if: always() && needs.plan.outputs.duplicate != 'true'
+    needs: [plan, groq, analyze]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.duplicate != 'true' && needs.groq.outputs.ok != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     strategy:
@@ -453,7 +568,7 @@ jobs:
 
   merge:
     name: "Merge shards & post sticky comment"
-    needs: [plan, analyze, critic]
+    needs: [plan, groq, analyze, critic]
     if: always() && needs.plan.outputs.duplicate != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5

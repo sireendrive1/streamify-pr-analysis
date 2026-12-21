@@ -15,11 +15,21 @@ VNNI+BF16** binaries (`ggml-org/llama.cpp` `v1.2.0`, `--no-mmproj`).
 
 ```text
 Streamify PR Event (workflow_dispatch pinned to v1.4.0)
-  -> Job 1: plan   (Python, ~10s)   dedupe, static checks, PR Contract Header, coupled shards
-  -> Job 2: analyze (1-6 AVX-512)   Qwen3.5-4B (Q4_K_M) -> candidates[] + file_facts[]
-  -> Job 3: critic  (1 Zen 5)       Ornith-1.5-9B (Q4_K_M) -> adversarial verify + 3-bullet summary
-  -> Job 4: merge   (Python, ~5s)   union coverage, Audit footer, upsert 1 sticky comment
+  -> Job 1: plan    (Python, ~10s)   dedupe, static checks, PR Contract Header, coupled shards
+  -> Job 2: groq    (optional fast)  single-account Groq (qwen3.8-27b + gpt-oss-120b)
+       ├─ ok=true  -> skips analyze & critic -> merge (~10-30s total)
+       └─ ok=false -> falls back automatically to AVX-512 below
+  -> Job 3: analyze (1-6 AVX-512)    Qwen3.5-4B (Q4_K_M) -> candidates[] + file_facts[]
+  -> Job 4: critic  (1 Zen 5)        Ornith-1.5-9B (Q4_K_M) -> adversarial verify + 3-bullet summary
+  -> Job 5: merge   (Python, ~5s)    union coverage, Audit footer, upsert 1 sticky comment
 ```
+
+### Optional Groq Fast Lane (single secret)
+
+Configure in **Settings -> Secrets and variables -> Actions**:
+- Secret: `GROQ_API_KEY` (single account; if unset, `429`, or error, falls back cleanly to AVX-512)
+- Optional variable: `GROQ_MAP_MODEL` (default: `qwen/qwen3.8-27b` for Map + Reduce)
+- Optional variable: `GROQ_CRITIC_MODEL` (default: `openai/gpt-oss-120b` for Stage 2 Critic)
 
 ### Models (pinned in `config/model.lock.json`)
 
