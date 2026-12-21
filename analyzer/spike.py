@@ -137,17 +137,23 @@ def normalize_risk(value: object) -> str:
     return RISK_ALIASES.get(s, s)
 
 
-def extract_json(text: str) -> dict:
-    """Extract the model's JSON object from llama-cli interactive output.
+_BAD_TRAILING_BS_RE = re.compile(r'(\\+)"(?=\s*,\s*"[A-Za-z0-9_]+"\s*:|\s*[}\]])')
 
-    v1.2.0's llama-cli wraps generation in a banner, an echoed prompt,
-    `[Start thinking]…[End thinking]` blocks, and a timings footer —
-    none of which are JSON. Strategy: drop thinking blocks (both tag
-    styles), then raw_decode candidate objects and prefer one that
-    actually looks like our schema (has summary/findings keys).
+
+def _repair_trailing_backslash_quotes(text: str) -> str:
+    """Fix LLM shell-line quotes ending in odd `\\"` before a JSON delimiter.
+
+    PR #719 regression: model copied a shell continuation line ending in `\\`
+    as `"evidence_quote":"... \\","issue":`, swallowing the closing quote.
+    Only invoked when strict json.JSONDecoder fails.
     """
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    text = re.sub(r"\[Start thinking\].*?\[End thinking\]", "", text, flags=re.S)
+    return _BAD_TRAILING_BS_RE.sub(
+        lambda m: (m.group(1) + "\\" if len(m.group(1)) % 2 == 1 else m.group(1)) + '"',
+        text,
+    )
+
+
+def _scan_json_object(text: str) -> dict | None:
     decoder = json.JSONDecoder()
     fallback: dict | None = None
     idx = text.find("{")
@@ -162,8 +168,28 @@ def extract_json(text: str) -> dict:
                 return obj
             fallback = fallback or obj
         idx = text.find("{", idx + 1)
-    if fallback is not None:
-        return fallback
+    return fallback
+
+
+def extract_json(text: str) -> dict:
+    """Extract the model's JSON object from llama-cli interactive output.
+
+    v1.2.0's llama-cli wraps generation in a banner, an echoed prompt,
+    `[Start thinking]…[End thinking]` blocks, and a timings footer —
+    none of which are JSON. Strategy: drop thinking blocks (both tag
+    styles), then raw_decode candidate objects and prefer one that
+    actually looks like our schema.
+    """
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    text = re.sub(r"\[Start thinking\].*?\[End thinking\]", "", text, flags=re.S)
+    obj = _scan_json_object(text)
+    if obj is not None:
+        return obj
+    repaired = _repair_trailing_backslash_quotes(text)
+    if repaired != text:
+        obj = _scan_json_object(repaired)
+        if obj is not None:
+            return obj
     raise ValueError("no JSON object in model output")
 
 

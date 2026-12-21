@@ -70,6 +70,23 @@ class Phase02Test(unittest.TestCase):
         out = extract_json("<think>draft reasoning</think>\n```json\n{\"summary\": \"ok\"}\n```")
         self.assertEqual(out["summary"], "ok")
 
+    def test_extract_json_repairs_pr719_trailing_backslash_quote(self):
+        # Captured from PR #719 run 50742006571: shell line ending in `\` was
+        # emitted as `\"` right before `,"issue":`, breaking strict JSON decode.
+        raw = (
+            "[Start thinking]\nshort trace\n[End thinking]\n"
+            '```json\n'
+            '{"summary":"Updates dispatch pin","risk":"low","risk_rationale":"CI only",'
+            '"findings":[{"severity":"minor","category":"migration",'
+            '"path":".github/workflows/pr-analysis-dispatch.yml","line":113,'
+            '"evidence_quote":"--arg target \\"$TARGET_REPO\\" --arg pr \\"$PR_NUMBER\\" \\",'
+            '"issue":"arg updated","suggestion":"verify"}]}\n```'
+        )
+        out = extract_json(raw)
+        self.assertEqual(out["risk"], "low")
+        self.assertEqual(len(out["findings"]), 1)
+        self.assertEqual(out["findings"][0]["issue"], "arg updated")
+
     def test_extract_json_handles_llama_cli_interactive_output(self):
         # Shape captured from real spike run 50652469500 (PR #700).
         raw = ("banner stuff signals: {'files_changed': 2}\n"
