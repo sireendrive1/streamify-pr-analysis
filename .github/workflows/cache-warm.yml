@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       role:
-        description: Model role to warm (map=Qwen3.5-4B, critic=Qwen3.5-9B)
+        description: Model role to warm (map=Qwen3.5-4B, critic=Ornith-1.5-9B)
         required: true
         default: map
         type: choice

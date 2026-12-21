@@ -26,10 +26,11 @@ class Phase02Test(unittest.TestCase):
         self.assertEqual(env["MODEL_FILE"], "Qwen3.5-4B-Q4_K_M.gguf")
         self.assertTrue(env["GGUF_CACHE_KEY"].endswith("-00fe7986ff5f"))
 
-        critic_env = shell_lines(lock, "Q4_0", role="critic")
+        critic_env = shell_lines(lock, "Q4_K_M", role="critic")
         self.assertEqual(critic_env["MODEL_ROLE"], "critic")
-        self.assertEqual(critic_env["MODEL_FILE"], "Qwen3.5-9B-Q4_0.gguf")
-        self.assertEqual(critic_env["GGUF_CACHE_KEY"], "gguf-qwen35-9b-q4_0-17670346b426")
+        self.assertEqual(critic_env["MODEL_REPO"], "ornith-ai/Ornith-1.5-9B-GGUF")
+        self.assertEqual(critic_env["MODEL_FILE"], "Ornith-1.5-9B-Q4_K_M.gguf")
+        self.assertEqual(critic_env["GGUF_CACHE_KEY"], "gguf-ornith15-9b-q4_k_m-70c112196e0b")
         self.assertEqual(len(critic_env["MODEL_SHA256"]), 64)
         self.assertGreater(int(critic_env["MODEL_SIZE"]), 5_000_000_000)
 

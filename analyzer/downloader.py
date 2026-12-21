@@ -41,7 +41,7 @@ def select_quant(lock: dict, quant: str | None, *, role: str = "map") -> tuple[s
 def shell_lines(lock: dict, quant: str | None, *, role: str = "map") -> dict[str, str]:
     section = resolve_section(lock, role)
     name, spec = select_quant(lock, quant, role=role)
-    prefix = section.get("cache_prefix") or ("gguf-qwen35-9b" if role == "critic" else "gguf-qwen35-4b")
+    prefix = section.get("cache_prefix") or ("gguf-ornith15-9b" if role == "critic" else "gguf-qwen35-4b")
     return {
         "MODEL_ROLE": role,
         "MODEL_QUANT": name,
@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("shell", "fetch", "verify"):
         p = sub.add_parser(name)
         p.add_argument("--role", choices=ROLES, default="map", help="Model role: map (4B) or critic (9B).")
-        p.add_argument("--quant", default="", help=f"Quant name (default {DEFAULT_QUANT} for map, Q4_0 for critic).")
+        p.add_argument("--quant", default="", help=f"Quant name (default {DEFAULT_QUANT}).")
         p.add_argument("--dest-dir", default="models")
     args = ap.parse_args(argv)
     lock = load_lock()
