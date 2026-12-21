@@ -254,7 +254,10 @@ def reduce_summary(
         return _deterministic_reduce_fallback(file_facts), elapsed
     try:
         obj = extract_json(stdout_text)
-        bullets = [str(b).strip().lstrip("- ").strip() for b in (obj.get("bullets") or []) if str(b).strip()]
+        bullets = [
+            b for raw_b in (obj.get("bullets") or [])
+            if (b := str(raw_b).strip().lstrip("- ").strip()) and b not in ("...", "…")
+        ]
         if not bullets:
             return _deterministic_reduce_fallback(file_facts), elapsed
         return "\n".join(f"- {b}" for b in bullets[:3]), elapsed

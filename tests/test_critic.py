@@ -108,7 +108,8 @@ class TestCritic(unittest.TestCase):
             prompt = Path(__file__).resolve().parent.parent / "prompts" / "reduce-system.md"
             ok_llama = _fake_llama(
                 root,
-                'printf \'%s\' \'{"bullets":["Introduces Z-order back priority.","Wires Android and JVM bridges.","No defects verified."]}\'',
+                'printf \'%s\' \'> echoed prompt\\n{"bullets":["...","...","..."]}\\n\\n'
+                '{"bullets":["Introduces Z-order back priority.","Wires Android and JVM bridges.","No defects verified."]}\'',
                 name="llama-ok",
             )
             summary, _ = reduce_summary(
@@ -120,7 +121,23 @@ class TestCritic(unittest.TestCase):
                 work_dir=root / "w1",
             )
             self.assertIn("- Introduces Z-order back priority.", summary)
+            self.assertNotIn("- ...", summary)
             self.assertEqual(len(summary.splitlines()), 3)
+
+            placeholder_llama = _fake_llama(
+                root,
+                'printf \'%s\' \'{"bullets":["...","...","..."]}\'',
+                name="llama-placeholder",
+            )
+            fb_ph, _ = reduce_summary(
+                ["a.kt: coordinator", "b.kt: bridge"],
+                [],
+                llama_cli=placeholder_llama,
+                model="m.gguf",
+                system_prompt=prompt,
+                work_dir=root / "w3",
+            )
+            self.assertIn("- a.kt: coordinator", fb_ph)
 
             bad_llama = _fake_llama(root, "printf 'not json at all'", name="llama-bad")
             fb, _ = reduce_summary(

@@ -154,21 +154,23 @@ def _repair_trailing_backslash_quotes(text: str) -> str:
 
 
 def _scan_json_object(text: str) -> dict | None:
+    """Return the LAST schema-matching JSON object (skips echoed prompt examples)."""
     decoder = json.JSONDecoder()
+    last_schema: dict | None = None
     fallback: dict | None = None
     idx = text.find("{")
     while idx >= 0:
         try:
-            obj, _ = decoder.raw_decode(text[idx:])
+            obj, end_off = decoder.raw_decode(text[idx:])
         except json.JSONDecodeError:
             idx = text.find("{", idx + 1)
             continue
         if isinstance(obj, dict):
-            if "candidates" in obj or "file_facts" in obj or "summary" in obj or "findings" in obj:
-                return obj
-            fallback = fallback or obj
-        idx = text.find("{", idx + 1)
-    return fallback
+            if any(k in obj for k in ("candidates", "file_facts", "summary", "findings", "bullets", "verdict")):
+                last_schema = obj
+            fallback = obj
+        idx = text.find("{", idx + max(1, end_off))
+    return last_schema if last_schema is not None else fallback
 
 
 def extract_json(text: str) -> dict:
