@@ -15,16 +15,35 @@ VNNI+BF16** binaries (`ggml-org/llama.cpp` `v1.2.0`, `--no-mmproj`).
 
 ```text
 Streamify PR Event (workflow_dispatch pinned to v1.4.0)
-  -> Job 1: plan    (Python, ~10s)   dedupe, static checks, PR Contract Header, coupled shards
-  -> Job 2: groq    (optional fast)  single-account Groq (qwen3.8-27b + gpt-oss-120b)
+  -> Job 1: plan    (Python, ~10s)   dedupe, static checks, PR Contract Header, coupled shards, PR class/visibility
+  -> Job 2: gemini  (optional, public repos) full-context 1 call (gemini-3.8-flash) + 1 Lite adjudication, result cache
+       ├─ ok=true  -> skips groq/analyze/critic -> merge (cache hit = 0 RPD)
+       └─ ok=false -> falls back to Groq pool below
+  -> Job 3: groq    (optional fast)  multi-key Groq pool (qwen3.8-27b + gpt-oss-120b)
        ├─ ok=true  -> skips analyze & critic -> merge (~10-30s total)
        └─ ok=false -> falls back automatically to AVX-512 below
-  -> Job 3: analyze (1-6 AVX-512)    Qwen3.5-4B (Q4_K_M) -> candidates[] + file_facts[]
-  -> Job 4: critic  (1 Zen 5)        Ornith-1.5-9B (Q4_K_M) -> adversarial verify + 3-bullet summary
-  -> Job 5: merge   (Python, ~5s)    union coverage, Audit footer, upsert 1 sticky comment
+  -> Job 4: analyze (1-6 AVX-512)    Qwen3.5-4B (Q4_K_M) -> candidates[] + file_facts[]
+  -> Job 5: critic  (1 Zen 5)        Ornith-1.5-9B (Q4_K_M) -> adversarial verify + 3-bullet summary
+  -> Job 6: merge   (Python, ~5s)    union coverage, Audit footer, upsert 1 sticky comment
 ```
 
-### Optional Groq Fast Lane (single secret)
+### Optional Gemini Full-Context Lane (free tier, public repos only)
+
+Two calls per PR: one `gemini-3.8-flash` review over the whole diff (≤160K
+tokens, no sharding; Lite primary when the top tier's daily quota is spent)
+plus one `gemini-3.5-flash-lite` adjudication over all grounded candidates.
+Five keys = five Google projects (limits are per project: 20 RPD top /
+500 RPD Lite); `analyzer/gemini_pool.py` rotates deterministically, parses
+429 `quotaId`s (per-day disables until Pacific midnight, per-minute cools
+down), and serializes one in-flight call per project (TPM semaphore).
+Results are cached in Actions cache by content hash — repeat packets cost
+0 RPD. Free keys are refused on private repos unless `GEMINI_PAID=true`.
+Kill switch: variable `ANALYSIS_PRIMARY=groq`. Push local keys from
+`.gemini-keys.env` (gitignored) with `scripts/set-gemini-secrets.sh`:
+- Secrets: `GEMINI_API_KEY_1`…`GEMINI_API_KEY_5` + `GEMINI_PROJECT_ID_1`…`_5`
+- Optional variables: `GEMINI_PRIMARY_MODEL`, `GEMINI_FALLBACK_MODEL`
+
+### Optional Groq Fast Lane (multi-secret pool)
 
 Configure in **Settings -> Secrets and variables -> Actions**:
 - Secrets: `GROQ_API_KEY` (slot 1) plus optional `GROQ_API_KEY_2`…`GROQ_API_KEY_6`.
@@ -86,6 +105,10 @@ analyzer/
   downloader.py    # pinned GGUF selector/verifier (--role map|critic)
   fetcher.py       # read-only GitHub API fetcher + unified diff parser
   gate.py          # circuit breaker (12/hr, 60/day) + cache presence check
+  gemini_pool.py   # Gemini streaming client + 5-project quota pool (429 taxonomy, PT-midnight rotation)
+  gemini_runner.py # full-context review + single Lite adjudication, packet-hash result cache
+  groq_pool.py     # multi-key Groq orchestrator (work-stealing pool)
+  groq_runner.py   # Groq Map/Critic/Reduce lane (pool-backed, AVX-512 fallback)
   merge.py         # fan-in merger, union coverage, Audit footer builder
   packet.py        # 4-tier packetizer, hardware-weighted shard planning
   render.py        # markdown sanitizer + sticky comment renderer
@@ -95,7 +118,7 @@ analyzer/
 config/model.lock.json
 prompts/           # review-system.md, critic-system.md, reduce-system.md
 evals/             # golden eval suite (run_eval.py + cases/*.json)
-tests/             # unit test suite (77 tests)
+tests/             # unit test suite (91 tests)
 .github/workflows/
   cache-warm.yml   # sole cache writer (role=map|critic, portable AVX-512 VNNI+BF16)
   pr-analysis.yml  # production 4-job pipeline (plan -> analyze -> critic -> merge)

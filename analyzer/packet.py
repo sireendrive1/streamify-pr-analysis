@@ -66,6 +66,32 @@ def file_priority(cf: ChangedFile) -> int:
     return 1
 
 
+def classify_pr(files: list[ChangedFile], pr_meta: dict | None = None) -> dict:
+    """Route a PR to a Gemini thinking/budget tier (senior routing table).
+
+    trivial  -- draft, bot author, or no code files: Lite LOW, 20K budget.
+    high-risk -- core/security label: 3.8 Flash HIGH, 160K budget.
+    normal   -- everything else: 3.8 Flash MEDIUM, 120K budget.
+    """
+    meta = pr_meta or {}
+    raw_labels = meta.get("labels") or []
+    labels = {
+        str(x.get("name") if isinstance(x, dict) else x).strip().lower()
+        for x in raw_labels
+    }
+    author = str(meta.get("author_login") or "")
+    is_bot = bool(meta.get("author_is_bot")) or author.endswith("[bot]")
+    viable = [cf for cf in files if file_priority(cf) < 9]
+    code = [cf for cf in viable if file_priority(cf) <= 2]
+    if meta.get("draft") or is_bot or not code:
+        return {"pr_class": "trivial", "thinking": "low", "budget_tokens": 20_000}
+    if labels & {"core", "security"} or any(
+        x.startswith(("core/", "security/")) for x in labels
+    ):
+        return {"pr_class": "high-risk", "thinking": "high", "budget_tokens": 160_000}
+    return {"pr_class": "normal", "thinking": "medium", "budget_tokens": 120_000}
+
+
 DEFAULT_MAX_SHARDS = 6
 SHARD_SINGLE_THRESHOLD = 3500
 SHARD_TARGET_TOKENS = 3800

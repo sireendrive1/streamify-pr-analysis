@@ -10,3 +10,4 @@ models/
 .cache-llama-build/
 .env
 .groq-keys.env
+.gemini-keys.env

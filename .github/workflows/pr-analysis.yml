@@ -63,6 +63,10 @@ jobs:
       viable_tokens_est: ${{ steps.plan.outputs.viable_tokens_est }}
       owner: ${{ steps.target.outputs.owner }}
       repo: ${{ steps.target.outputs.repo }}
+      pr_class: ${{ steps.plan.outputs.pr_class }}
+      gemini_thinking: ${{ steps.plan.outputs.gemini_thinking }}
+      gemini_budget_tokens: ${{ steps.plan.outputs.gemini_budget_tokens }}
+      repo_visibility: ${{ steps.plan.outputs.repo_visibility }}
     env:
       TARGET_REPO: ${{ inputs.target_repo }}
       PR_NUMBER: ${{ inputs.pr_number }}
@@ -124,10 +128,184 @@ jobs:
           path: out/shard-plan.json
           retention-days: 1
 
+  gemini:
+    name: "Gemini full-context (fallback: Groq pool)"
+    needs: plan
+    # Free-tier keys are only ever sent public-repo diffs: private target
+    # repos require GEMINI_PAID=true (strict 0-cost default keeps it false).
+    if: >-
+      needs.plan.outputs.duplicate != 'true'
+      && vars.ANALYSIS_PRIMARY != 'groq'
+      && (needs.plan.outputs.repo_visibility == 'public' || vars.GEMINI_PAID == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      ok: ${{ steps.result.outputs.ok }}
+      reason: ${{ steps.result.outputs.reason }}
+    env:
+      TARGET_REPO: ${{ inputs.target_repo }}
+      PR_NUMBER: ${{ inputs.pr_number }}
+      HEAD_SHA: ${{ inputs.head_sha }}
+      THINKING_LEVEL: ${{ needs.plan.outputs.gemini_thinking }}
+      BUDGET_TOKENS: ${{ needs.plan.outputs.gemini_budget_tokens }}
+    steps:
+      - name: Check GEMINI key availability
+        id: key
+        env:
+          GEMINI_API_KEY_1: ${{ secrets.GEMINI_API_KEY_1 }}
+          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
+          GEMINI_API_KEY_4: ${{ secrets.GEMINI_API_KEY_4 }}
+          GEMINI_API_KEY_5: ${{ secrets.GEMINI_API_KEY_5 }}
+        run: |
+          if [ -n "${GEMINI_API_KEY_1:-}${GEMINI_API_KEY_2:-}${GEMINI_API_KEY_3:-}${GEMINI_API_KEY_4:-}${GEMINI_API_KEY_5:-}" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "No GEMINI keys set — falling back to Groq pool."
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.key.outputs.present == 'true'
+      - uses: actions/setup-python@v5
+        if: steps.key.outputs.present == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Mint reviewer token (fetch, read-only)
+        id: mint-fetch
+        if: steps.key.outputs.present == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.REVIEWER_APP_ID }}
+          private-key: ${{ secrets.REVIEWER_APP_PRIVATE_KEY }}
+          owner: ${{ needs.plan.outputs.owner }}
+          repositories: ${{ needs.plan.outputs.repo }}
+          permission-contents: read
+
+      - name: Build full-context packet (no sharding)
+        if: steps.key.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ steps.mint-fetch.outputs.token }}
+        run: >-
+          python3 -m analyzer.cli
+          --repo "$TARGET_REPO" --pr "$PR_NUMBER"
+          --out-dir packets/shard-0
+          --context-mode full
+          --budget-tokens "${BUDGET_TOKENS:-120000}"
+          --max-head-files 40
+
+      - name: Compute packet result-cache hash
+        id: hash
+        if: steps.key.outputs.present == 'true'
+        env:
+          GEMINI_PRIMARY_MODEL: ${{ vars.GEMINI_PRIMARY_MODEL }}
+        run: >-
+          python3 -m analyzer.gemini_runner
+          --hash-packet packets/shard-0/packet.md
+          --hash-model "${GEMINI_PRIMARY_MODEL:-gemini-3.8-flash}"
+          --hash-thinking "${THINKING_LEVEL:-medium}"
+          --hash-budget "${BUDGET_TOKENS:-120000}"
+
+      - name: Restore Gemini result cache (zero RPD on hit)
+        id: resultcache
+        if: steps.key.outputs.present == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: gemini-cache
+          key: gemini-result-${{ steps.hash.outputs.packet_hash }}
+
+      - name: Stage cached result
+        id: stage
+        if: steps.key.outputs.present == 'true' && steps.resultcache.outputs.cache-hit == 'true'
+        run: |
+          mkdir -p gemini-out
+          cp -r gemini-cache/shard-results gemini-out/
+          cp -r gemini-cache/critic-out gemini-out/
+          if [ -f gemini-cache/telemetry.json ]; then cp gemini-cache/telemetry.json gemini-out/; fi
+          echo "cache_hit=true" >> "$GITHUB_OUTPUT"
+          echo "Gemini result cache HIT (packet ${{ steps.hash.outputs.packet_hash }}) — 0 RPD spent." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run Gemini review + Lite adjudication (no GitHub token in scope)
+        id: gemini
+        if: steps.key.outputs.present == 'true' && steps.resultcache.outputs.cache-hit != 'true'
+        env:
+          GEMINI_API_KEY_1: ${{ secrets.GEMINI_API_KEY_1 }}
+          GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+          GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
+          GEMINI_API_KEY_4: ${{ secrets.GEMINI_API_KEY_4 }}
+          GEMINI_API_KEY_5: ${{ secrets.GEMINI_API_KEY_5 }}
+          GEMINI_PROJECT_ID_1: ${{ secrets.GEMINI_PROJECT_ID_1 }}
+          GEMINI_PROJECT_ID_2: ${{ secrets.GEMINI_PROJECT_ID_2 }}
+          GEMINI_PROJECT_ID_3: ${{ secrets.GEMINI_PROJECT_ID_3 }}
+          GEMINI_PROJECT_ID_4: ${{ secrets.GEMINI_PROJECT_ID_4 }}
+          GEMINI_PROJECT_ID_5: ${{ secrets.GEMINI_PROJECT_ID_5 }}
+          GEMINI_PRIMARY_MODEL: ${{ vars.GEMINI_PRIMARY_MODEL }}
+          GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL }}
+        run: >-
+          python3 -u -m analyzer.gemini_runner
+          --packets-dir packets
+          --out-dir gemini-out
+          --pr-number "$PR_NUMBER"
+          --head-sha "$HEAD_SHA"
+          --thinking-level "${THINKING_LEVEL:-medium}"
+          --stream
+
+      - name: Record Gemini lane outcome
+        id: result
+        if: always()
+        run: |
+          if [ "${{ steps.stage.outputs.cache_hit }}" = "true" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "reason=CACHE_HIT" >> "$GITHUB_OUTPUT"
+          elif [ "${{ steps.gemini.outputs.ok }}" = "true" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "reason=OK" >> "$GITHUB_OUTPUT"
+            echo "Gemini lane succeeded — skipping Groq/AVX-512." >> "$GITHUB_STEP_SUMMARY"
+          else
+            REASON="${{ steps.gemini.outputs.reason }}"
+            [ -n "$REASON" ] || REASON="NO_GEMINI_KEY"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "reason=$REASON" >> "$GITHUB_OUTPUT"
+            echo "Gemini lane skipped/failed (\`$REASON\`) — falling back to Groq pool." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Gemini shard result
+        if: steps.result.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-result-0
+          path: gemini-out/shard-results/**
+          retention-days: 7
+
+      - name: Upload Gemini critic result
+        if: steps.result.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: critic-result
+          path: gemini-out/critic-out/critic-result.json
+          retention-days: 7
+
+      - name: Save Gemini result cache
+        if: steps.result.outputs.ok == 'true' && steps.resultcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: gemini-out
+          key: gemini-result-${{ steps.hash.outputs.packet_hash }}
+
+      - name: Upload Gemini telemetry
+        if: always() && hashFiles('gemini-out/telemetry.json') != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: gemini-telemetry
+          path: gemini-out/telemetry.json
+          retention-days: 7
+
   groq:
     name: "Groq fast lane (fallback: AVX-512)"
-    needs: plan
-    if: needs.plan.outputs.duplicate != 'true'
+    needs: [plan, gemini]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.duplicate != 'true' && needs.gemini.outputs.ok != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 4
     outputs:
@@ -253,8 +431,8 @@ jobs:
 
   analyze:
     name: "Analyze (probe ${{ matrix.probe }})"
-    needs: [plan, groq]
-    if: needs.plan.outputs.duplicate != 'true' && needs.groq.outputs.ok != 'true'
+    needs: [plan, gemini, groq]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.duplicate != 'true' && needs.gemini.outputs.ok != 'true' && needs.groq.outputs.ok != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     strategy:
@@ -442,8 +620,8 @@ jobs:
 
   critic:
     name: "Critic & Reduce (probe ${{ matrix.probe }})"
-    needs: [plan, groq, analyze]
-    if: always() && needs.plan.result == 'success' && needs.plan.outputs.duplicate != 'true' && needs.groq.outputs.ok != 'true'
+    needs: [plan, gemini, groq, analyze]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.duplicate != 'true' && needs.gemini.outputs.ok != 'true' && needs.groq.outputs.ok != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     strategy:
@@ -580,7 +758,7 @@ jobs:
 
   merge:
     name: "Merge shards & post sticky comment"
-    needs: [plan, groq, analyze, critic]
+    needs: [plan, gemini, groq, analyze, critic]
     if: always() && needs.plan.outputs.duplicate != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5

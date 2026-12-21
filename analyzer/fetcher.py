@@ -98,6 +98,10 @@ class GithubClient:
     def get_pull(self, number: int) -> dict:
         return self.get_json(f"/pulls/{number}")
 
+    def get_repo(self) -> dict:
+        """Repo metadata for the client's repo (visibility gate input)."""
+        return self.get_json("")
+
     def get_pull_files(self, number: int) -> list[ChangedFile]:
         files: list[ChangedFile] = []
         page = 1
