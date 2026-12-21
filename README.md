@@ -32,7 +32,7 @@ Streamify PR Event (workflow_dispatch pinned to v1.4.0)
 Two calls per PR: one `gemini-3.8-flash` review over the whole diff (≤160K
 tokens, no sharding; Lite primary when the top tier's daily quota is spent)
 plus one `gemini-3.5-flash-lite` adjudication over all grounded candidates.
-Five keys = five Google projects (limits are per project: 20 RPD top /
+Six keys = six Google projects (limits are per project: 20 RPD top /
 500 RPD Lite); `analyzer/gemini_pool.py` rotates deterministically, parses
 429 `quotaId`s (per-day disables until Pacific midnight, per-minute cools
 down), and serializes one in-flight call per project (TPM semaphore).
@@ -40,7 +40,7 @@ Results are cached in Actions cache by content hash — repeat packets cost
 0 RPD. Free keys are refused on private repos unless `GEMINI_PAID=true`.
 Kill switch: variable `ANALYSIS_PRIMARY=groq`. Push local keys from
 `.gemini-keys.env` (gitignored) with `scripts/set-gemini-secrets.sh`:
-- Secrets: `GEMINI_API_KEY_1`…`GEMINI_API_KEY_5` + `GEMINI_PROJECT_ID_1`…`_5`
+- Secrets: `GEMINI_API_KEY_1`…`GEMINI_API_KEY_6` + `GEMINI_PROJECT_ID_1`…`_6`
 - Optional variables: `GEMINI_PRIMARY_MODEL`, `GEMINI_FALLBACK_MODEL`
 
 ### Optional Groq Fast Lane (multi-secret pool)
@@ -105,7 +105,7 @@ analyzer/
   downloader.py    # pinned GGUF selector/verifier (--role map|critic)
   fetcher.py       # read-only GitHub API fetcher + unified diff parser
   gate.py          # circuit breaker (12/hr, 60/day) + cache presence check
-  gemini_pool.py   # Gemini streaming client + 5-project quota pool (429 taxonomy, PT-midnight rotation)
+  gemini_pool.py   # Gemini streaming client + 6-project quota pool (429 taxonomy, PT-midnight rotation)
   gemini_runner.py # full-context review + single Lite adjudication, packet-hash result cache
   groq_pool.py     # multi-key Groq orchestrator (work-stealing pool)
   groq_runner.py   # Groq Map/Critic/Reduce lane (pool-backed, AVX-512 fallback)

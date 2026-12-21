@@ -157,8 +157,9 @@ jobs:
           GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
           GEMINI_API_KEY_4: ${{ secrets.GEMINI_API_KEY_4 }}
           GEMINI_API_KEY_5: ${{ secrets.GEMINI_API_KEY_5 }}
+          GEMINI_API_KEY_6: ${{ secrets.GEMINI_API_KEY_6 }}
         run: |
-          if [ -n "${GEMINI_API_KEY_1:-}${GEMINI_API_KEY_2:-}${GEMINI_API_KEY_3:-}${GEMINI_API_KEY_4:-}${GEMINI_API_KEY_5:-}" ]; then
+          if [ -n "${GEMINI_API_KEY_1:-}${GEMINI_API_KEY_2:-}${GEMINI_API_KEY_3:-}${GEMINI_API_KEY_4:-}${GEMINI_API_KEY_5:-}${GEMINI_API_KEY_6:-}" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "present=false" >> "$GITHUB_OUTPUT"
@@ -235,11 +236,13 @@ jobs:
           GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
           GEMINI_API_KEY_4: ${{ secrets.GEMINI_API_KEY_4 }}
           GEMINI_API_KEY_5: ${{ secrets.GEMINI_API_KEY_5 }}
+          GEMINI_API_KEY_6: ${{ secrets.GEMINI_API_KEY_6 }}
           GEMINI_PROJECT_ID_1: ${{ secrets.GEMINI_PROJECT_ID_1 }}
           GEMINI_PROJECT_ID_2: ${{ secrets.GEMINI_PROJECT_ID_2 }}
           GEMINI_PROJECT_ID_3: ${{ secrets.GEMINI_PROJECT_ID_3 }}
           GEMINI_PROJECT_ID_4: ${{ secrets.GEMINI_PROJECT_ID_4 }}
           GEMINI_PROJECT_ID_5: ${{ secrets.GEMINI_PROJECT_ID_5 }}
+          GEMINI_PROJECT_ID_6: ${{ secrets.GEMINI_PROJECT_ID_6 }}
           GEMINI_PRIMARY_MODEL: ${{ vars.GEMINI_PRIMARY_MODEL }}
           GEMINI_FALLBACK_MODEL: ${{ vars.GEMINI_FALLBACK_MODEL }}
         run: >-

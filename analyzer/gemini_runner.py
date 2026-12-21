@@ -8,7 +8,7 @@ before anything is rendered. Model output is data -- it never reaches a
 shell, a workflow expression, or merge logic beyond the validated fields.
 
 Quota shape (strictly free tier): the primary call goes to
-gemini-3.8-flash (20 RPD/project) across a 5-project pool; if every project
+gemini-3.8-flash (20 RPD/project) across a 6-project pool; if every project
 is daily-exhausted the same full packet goes to gemini-3.5-flash-lite
 (500 RPD/project). Critic+reduce are ONE Lite adjudication call over all
 grounded candidates. Total: 2 calls per PR. On any lane-fatal failure this
@@ -42,8 +42,8 @@ from .validate import validate_findings
 PROMPT_VERSION = "gemini-v1"
 DEFAULT_PRIMARY_MODEL = "gemini-3.8-flash"
 DEFAULT_LITE_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_TIMEOUT_S = 180
-DEFAULT_DEADLINE_S = 240.0
+DEFAULT_TIMEOUT_S = 60
+DEFAULT_DEADLINE_S = 150.0
 TRIVIAL_TOKEN_THRESHOLD = 20_000
 
 
@@ -222,9 +222,8 @@ def run_gemini_pipeline(
                 schema=REVIEW_SCHEMA_GEMINI, seed=_seed(shard_index),
             )
         except GeminiError as exc:
-            if exc.reason == "GEMINI_DEADLINE":
-                raise
-            # Daily-exhausted / all keys down for the top model -> Lite primary.
+            # Daily-exhausted / 503-overloaded / deadline on the top model
+            # (per-call deadline window) -> Lite primary gets its own window.
             used_model = lite_model
             content, usage, slot = _gen(
                 stage="primary-lite-fallback", model=lite_model, system=review_system,

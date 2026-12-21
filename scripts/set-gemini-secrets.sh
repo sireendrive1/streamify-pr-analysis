@@ -23,7 +23,7 @@ fi
 declare -A VALS=()
 while IFS='=' read -r name value || [ -n "${name:-}" ]; do
   case "$name" in
-    GEMINI_API_KEY|GEMINI_API_KEY_[1-5]|GEMINI_PROJECT_ID_[1-5])
+    GEMINI_API_KEY|GEMINI_API_KEY_[1-6]|GEMINI_PROJECT_ID_[1-6])
       value="${value#"${value%%[![:space:]]*}"}"
       value="${value%"${value##*[![:space:]]}"}"
       value="${value%\"}"; value="${value#\"}"
@@ -41,7 +41,7 @@ set_secret() {
 
 slot1="${VALS[GEMINI_API_KEY_1]:-${VALS[GEMINI_API_KEY]:-}}"
 if [ -n "$slot1" ]; then set_secret GEMINI_API_KEY_1 "$slot1"; else echo "skip slot 1 key (empty)"; fi
-for n in 1 2 3 4 5; do
+for n in 1 2 3 4 5 6; do
   p="${VALS[GEMINI_PROJECT_ID_$n]:-}"
   if [ -n "$p" ]; then set_secret "GEMINI_PROJECT_ID_$n" "$p"; else echo "skip project $n (empty)"; fi
   if [ "$n" -gt 1 ]; then

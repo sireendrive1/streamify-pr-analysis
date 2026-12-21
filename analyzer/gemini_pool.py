@@ -2,9 +2,9 @@
 
 Free-tier Gemini limits are per *project* (not per key): 3.8 Flash 20 RPD /
 5 RPM / 250K TPM, Flash-Lite 500 RPD / 10-15 RPM / 250K TPM (shown in AI
-Studio; RPD resets midnight Pacific). One key per project, five projects,
+Studio; RPD resets midnight Pacific). One key per project, six projects,
 forms the pool. Each slot carries a declared project_id (asserted distinct
-at startup -- five keys in one project would share a single quota).
+at startup -- six keys in one project would share a single quota).
 
 Calls use streamGenerateContent (SSE) with the x-goog-api-key header --
 keys never appear in URLs. 429s are classified from error.details
@@ -31,7 +31,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-MAX_GEMINI_KEY_SLOTS = 5
+MAX_GEMINI_KEY_SLOTS = 6
 # Conservative per-model RPM self-limits (server 429s remain truth).
 _DEFAULT_RPM_LIMIT = 4
 _RPM_LIMITS = {
@@ -231,10 +231,10 @@ class GeminiClient:
                 print(f"[gemini] pacing {wait:.1f}s (per-minute self-limit {limit})", flush=True)
             self._sleep(wait)
 
-    def _default_stream(self, url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], list[bytes]]:
+    def _default_stream(self, url: str, headers: dict[str, str], body: bytes, timeout_s: int | None = None) -> tuple[int, dict[str, str], list[bytes]]:
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with urllib.request.urlopen(req, timeout=timeout_s or self.timeout_s) as resp:
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 lines: list[bytes] = []
                 started = self._clock()
@@ -260,6 +260,7 @@ class GeminiClient:
         temperature: float = 0.2,
         max_output_tokens: int = 8192,
         response_schema: dict | None = None,
+        timeout_s: int | None = None,
     ) -> tuple[str, dict]:
         """One streaming generateContent call. Returns (text, usage)."""
         self.first_token_s = None
@@ -286,10 +287,11 @@ class GeminiClient:
             "User-Agent": "streamify-pr-analysis/1.4",
         }
         self._pace(model)
+        effective_timeout = timeout_s or self.timeout_s
         if self._stream_fn is not None:
-            status, _hdrs, lines = self._stream_fn(url, headers, body, self.timeout_s)
+            status, _hdrs, lines = self._stream_fn(url, headers, body, effective_timeout)
         else:
-            status, _hdrs, lines = self._default_stream(url, headers, body)
+            status, _hdrs, lines = self._default_stream(url, headers, body, effective_timeout)
 
         if status >= 400:
             info = _classify_error(status, b"".join(lines).decode("utf-8", "replace"))
@@ -309,6 +311,7 @@ class GeminiClient:
                 f"GEMINI_HTTP_{status}",
                 info["message"][:200] or f"HTTP {status}",
                 retryable=status >= 500,
+                cooldown_s=15.0 if status == 503 else 0.0,
                 model_missing=info["model_missing"],
             )
         text, usage = parse_sse_lines(lines)
@@ -325,7 +328,7 @@ class GeminiClient:
 def collect_gemini_keys(env: Mapping[str, str] | None = None) -> list[tuple[str, str]]:
     """Ordered (key, project_id) slots from env; empty slots skipped.
 
-    Keys: GEMINI_API_KEY (slot 1 legacy) or GEMINI_API_KEY_1..5.
+    Keys: GEMINI_API_KEY (slot 1 legacy) or GEMINI_API_KEY_1..6.
     Project IDs: GEMINI_PROJECT_ID_1..5, else GEMINI_PROJECT_IDS (csv),
     else a synthetic per-slot label (distinctness trivially holds).
     """
@@ -378,7 +381,7 @@ class GeminiPool:
         clients: list[GeminiClient],
         project_ids: list[str] | None = None,
         *,
-        deadline_s: float = 240.0,
+        deadline_s: float = 150.0,
         clock_fn=time.monotonic,
         wall_fn=time.time,
         sleep_fn=time.sleep,
@@ -399,7 +402,6 @@ class GeminiPool:
             _Slot(index=i, client=c, project_id=projects[i]) for i, c in enumerate(clients)
         ]
         self._deadline_s = deadline_s
-        self._started = clock_fn()
         self._clock = clock_fn
         self._wall = wall_fn
         self._sleep = sleep_fn
@@ -409,8 +411,8 @@ class GeminiPool:
     def size(self) -> int:
         return len(self._slots)
 
-    def _deadline_exceeded(self) -> bool:
-        return (self._clock() - self._started) > self._deadline_s
+    def _deadline_exceeded(self, started: float) -> bool:
+        return (self._clock() - started) > self._deadline_s
 
     def _usable(self, slot: _Slot, model: str, exclude: set[int]) -> bool:
         if slot.disabled or model in slot.disabled_models or slot.index in exclude:
@@ -430,11 +432,11 @@ class GeminiPool:
         )
 
     def _acquire(self, model: str, exclude: set[int], seed: str, attempt: int,
-                 last_exc: GeminiError | None) -> _Slot:
+                 last_exc: GeminiError | None, started: float) -> _Slot:
         start = rotation_index(f"{seed}:{attempt}", len(self._slots)) if seed else 0
         order = [self._slots[(start + k) % len(self._slots)] for k in range(len(self._slots))]
         while True:
-            if self._deadline_exceeded():
+            if self._deadline_exceeded(started):
                 raise GeminiError("GEMINI_DEADLINE", f"pool deadline {self._deadline_s:.0f}s exceeded")
             for slot in order:
                 if self._usable(slot, model, exclude) and slot.lock.acquire(blocking=False):
@@ -474,6 +476,8 @@ class GeminiPool:
         elif exc.per_minute or exc.reason == "GEMINI_RATE_LIMIT":
             wait = min(max(exc.cooldown_s or 60.0, 1.0), self._max_cooldown_s)
             slot.cooldown_until = self._clock() + wait
+        elif exc.cooldown_s:
+            slot.cooldown_until = self._clock() + min(max(exc.cooldown_s, 1.0), self._max_cooldown_s)
         elif exc.retryable:
             slot.cooldown_until = self._clock() + 2.0
 
@@ -493,8 +497,13 @@ class GeminiPool:
         exclude: set[int] = set()
         last_exc: GeminiError | None = None
         max_attempts = max(4, 2 * len(self._slots))
+        started = self._clock()
         for attempt in range(max_attempts):
-            slot = self._acquire(model, exclude, rotation_seed, attempt, last_exc)
+            slot = self._acquire(model, exclude, rotation_seed, attempt, last_exc, started)
+            remaining = self._deadline_s - (self._clock() - started)
+            if remaining <= 5:
+                slot.lock.release()
+                raise GeminiError("GEMINI_DEADLINE", f"pool deadline {self._deadline_s:.0f}s exceeded")
             try:
                 text, usage = slot.client.generate(
                     model=model,
@@ -504,6 +513,7 @@ class GeminiPool:
                     temperature=temperature,
                     max_output_tokens=max_output_tokens,
                     response_schema=response_schema,
+                    timeout_s=max(5, min(slot.client.timeout_s, int(remaining))),
                 )
             except GeminiError as exc:
                 self._on_error(slot, model, exc)
