@@ -203,13 +203,21 @@ class GroqClient:
             self._update_rate_limits(resp_headers)
 
             if status == 429:
+                snippet = raw[:240].replace("\n", " ")
                 retry_after = _parse_reset_seconds(resp_headers.get("retry-after")) or self._reset_tokens_s
-                if attempt == 0 and 0 < retry_after <= MAX_RETRY_WAIT_S:
+                if self._stream:
+                    print(
+                        f"[groq] HTTP 429 retry_after={retry_after:.2f}s "
+                        f"rem_req={self._remaining_requests} rem_tok={self._remaining_tokens} "
+                        f"body={snippet}",
+                        flush=True,
+                    )
+                if attempt == 0 and 0 < retry_after <= MAX_RETRY_WAIT_S and "tokens per day" not in snippet.lower() and "requests per day" not in snippet.lower():
                     if self._stream:
-                        print(f"[groq] HTTP 429 — retrying once after {retry_after:.1f}s", flush=True)
-                    self._sleep(retry_after)
+                        print(f"[groq] retrying once after {max(1.0, retry_after):.1f}s", flush=True)
+                    self._sleep(max(1.0, retry_after))
                     continue
-                raise GroqFallbackError("GROQ_RATE_LIMIT", f"HTTP 429 (retry_after={retry_after:.1f}s)")
+                raise GroqFallbackError("GROQ_RATE_LIMIT", f"HTTP 429 (retry_after={retry_after:.2f}s): {snippet}")
 
             if status in (401, 403):
                 raise GroqFallbackError("GROQ_AUTH_ERROR", f"HTTP {status}")
