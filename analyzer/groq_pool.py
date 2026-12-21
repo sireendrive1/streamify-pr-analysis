@@ -145,7 +145,7 @@ class KeyPool:
         model: str,
         user_prompt: str,
         system_prompt: str = "",
-        max_tokens: int = 1200,
+        max_tokens: int = 900,
         temperature: float = 0.2,
     ) -> tuple[str, dict, int]:
         """Run one chat completion, rerouting across keys on failure.

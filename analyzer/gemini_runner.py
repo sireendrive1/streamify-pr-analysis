@@ -155,7 +155,9 @@ def run_gemini_pipeline(
     telemetry: list[dict] = []
 
     def _gen(*, stage: str, model: str, system: str, user: str, thinking: str,
-             schema: dict, seed: str, max_output_tokens: int = 8192) -> tuple[str, dict, int]:
+             schema: dict, seed: str, max_output_tokens: int = 8192,
+             fail_fast: bool = False,
+             per_call_deadline_s: float | None = None) -> tuple[str, dict, int]:
         started = time.monotonic()
         try:
             text, usage, slot = pool.generate(
@@ -166,6 +168,8 @@ def run_gemini_pipeline(
                 max_output_tokens=max_output_tokens,
                 response_schema=schema,
                 rotation_seed=seed,
+                fail_fast=fail_fast,
+                per_call_deadline_s=per_call_deadline_s,
             )
         except GeminiError as exc:
             telemetry.append({
@@ -220,10 +224,17 @@ def run_gemini_pipeline(
                 stage="primary", model=primary_model, system=review_system,
                 user=packet_md, thinking=thinking_level,
                 schema=REVIEW_SCHEMA_GEMINI, seed=_seed(shard_index),
+                fail_fast=True, per_call_deadline_s=45.0,
             )
         except GeminiError as exc:
             # Daily-exhausted / 503-overloaded / deadline on the top model
             # (per-call deadline window) -> Lite primary gets its own window.
+            if stream:
+                print(
+                    f"[gemini] primary model={primary_model} failed "
+                    f"({exc.reason}: {str(exc)[:200]}) — falling back to {lite_model}",
+                    flush=True,
+                )
             used_model = lite_model
             content, usage, slot = _gen(
                 stage="primary-lite-fallback", model=lite_model, system=review_system,
@@ -235,6 +246,12 @@ def run_gemini_pipeline(
         except Exception:
             if used_model == primary_model:
                 # Schema/parse failure: one Lite retry, then lane fallback.
+                if stream:
+                    print(
+                        f"[gemini] primary model={primary_model} returned unparseable JSON "
+                        f"snippet={content[:200]!r} — retrying on {lite_model}",
+                        flush=True,
+                    )
                 used_model = lite_model
                 content, usage, slot = _gen(
                     stage="primary-lite-retry", model=lite_model, system=review_system,
@@ -244,9 +261,15 @@ def run_gemini_pipeline(
                 try:
                     result = _parse_json_text(content)
                 except Exception as exc2:
-                    raise GeminiError("GEMINI_BAD_JSON", f"shard {shard_index}: {exc2}") from exc2
+                    raise GeminiError(
+                        "GEMINI_BAD_JSON",
+                        f"shard {shard_index}: {exc2}; snippet={content[:200]!r}",
+                    ) from exc2
             else:
-                raise GeminiError("GEMINI_BAD_JSON", f"shard {shard_index}: unparseable primary output")
+                raise GeminiError(
+                    "GEMINI_BAD_JSON",
+                    f"shard {shard_index}: unparseable primary output; snippet={content[:200]!r}",
+                )
         primary_s += time.monotonic() - started
 
         result["risk"] = normalize_risk(result.get("risk"))

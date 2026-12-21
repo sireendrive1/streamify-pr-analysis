@@ -45,11 +45,12 @@ from .validate import validate_findings
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_MAP_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_CRITIC_MODEL = "openai/gpt-oss-120b"
+DEFAULT_MAP_FALLBACK_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
 DEFAULT_TIMEOUT_S = 60
 DEFAULT_POOL_DEADLINE_S = 150.0
 MAX_RETRY_WAIT_S = 15.0
 MIN_REQUEST_GAP_S = 1.0
-DEFAULT_MAP_MAX_TOKENS = 1200
+DEFAULT_MAP_MAX_TOKENS = 900
 DEFAULT_CRITIC_MAX_TOKENS = 700
 DEFAULT_REDUCE_MAX_TOKENS = 300
 MAX_GROQ_KEY_SLOTS = 6
@@ -425,13 +426,37 @@ def run_groq_pipeline(
                 flush=True,
             )
         started = time.monotonic()
-        content, usage, slot = pool.chat_json(
-            model=map_model,
-            system_prompt=review_system,
-            user_prompt=packet_md,
-            max_tokens=DEFAULT_MAP_MAX_TOKENS,
-            temperature=0.2,
-        )
+        candidate_models = [map_model] + [
+            m for m in DEFAULT_MAP_FALLBACK_MODELS if m != map_model
+        ]
+        used_map_model = map_model
+        last_exc: GroqFallbackError | None = None
+        for idx, cand in enumerate(candidate_models):
+            try:
+                content, usage, slot = pool.chat_json(
+                    model=cand,
+                    system_prompt=review_system,
+                    user_prompt=packet_md,
+                    max_tokens=DEFAULT_MAP_MAX_TOKENS,
+                    temperature=0.2,
+                )
+                used_map_model = cand
+                last_exc = None
+                break
+            except GroqFallbackError as exc:
+                last_exc = exc
+                if exc.reason in ("GROQ_RATE_LIMIT", "GROQ_MODEL_NOT_FOUND") and idx + 1 < len(candidate_models):
+                    nxt = candidate_models[idx + 1]
+                    if stream:
+                        print(
+                            f"[groq] shard {shard_index + 1}/{shard_count} model={cand} "
+                            f"hit {exc.reason} — switching to {nxt}",
+                            flush=True,
+                        )
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
         elapsed = round(time.monotonic() - started, 1)
 
         try:
@@ -447,7 +472,7 @@ def run_groq_pipeline(
         raw_candidates = result.get("candidates") if "candidates" in result else result.get("findings")
         file_facts = [str(x).strip() for x in (result.get("file_facts") or []) if str(x).strip()]
         validation = validate_findings(raw_candidates, shown)
-        model_label = f"Groq ({map_model} + {critic_model})"
+        model_label = f"Groq ({used_map_model} + {critic_model})"
         summary_text = result.get("summary") or "\n".join(f"- {ff}" for ff in file_facts[:5])
         comment = render_comment(
             {**result, "summary": summary_text, "findings": validation.accepted},

@@ -432,12 +432,14 @@ class GeminiPool:
         )
 
     def _acquire(self, model: str, exclude: set[int], seed: str, attempt: int,
-                 last_exc: GeminiError | None, started: float) -> _Slot:
+                 last_exc: GeminiError | None, started: float,
+                 *, fail_fast: bool = False, deadline_s: float | None = None) -> _Slot:
         start = rotation_index(f"{seed}:{attempt}", len(self._slots)) if seed else 0
         order = [self._slots[(start + k) % len(self._slots)] for k in range(len(self._slots))]
+        eff_deadline = self._deadline_s if deadline_s is None else min(self._deadline_s, deadline_s)
         while True:
-            if self._deadline_exceeded(started):
-                raise GeminiError("GEMINI_DEADLINE", f"pool deadline {self._deadline_s:.0f}s exceeded")
+            if (self._clock() - started) > eff_deadline:
+                raise GeminiError("GEMINI_DEADLINE", f"pool deadline {eff_deadline:.0f}s exceeded")
             for slot in order:
                 if self._usable(slot, model, exclude) and slot.lock.acquire(blocking=False):
                     return slot
@@ -449,8 +451,11 @@ class GeminiPool:
                 s.index in exclude or s.disabled or model in s.disabled_models
                 or self._wall() < s.exhausted_until_by_model.get(model, 0.0)
                 for s in self._slots
-            ) and last_exc is not None and last_exc.retryable and not last_exc.daily:
-                exclude.clear()
+            ) and last_exc is not None:
+                if fail_fast:
+                    raise last_exc
+                if last_exc.retryable and not last_exc.daily:
+                    exclude.clear()
             self._sleep(0.05)
 
     def _on_error(self, slot: _Slot, model: str, exc: GeminiError) -> None:
@@ -492,18 +497,28 @@ class GeminiPool:
         max_output_tokens: int = 8192,
         response_schema: dict | None = None,
         rotation_seed: str = "",
+        fail_fast: bool = False,
+        per_call_deadline_s: float | None = None,
     ) -> tuple[str, dict, int]:
         """One Gemini call with cross-project rerouting. (text, usage, slot)."""
         exclude: set[int] = set()
         last_exc: GeminiError | None = None
-        max_attempts = max(4, 2 * len(self._slots))
+        max_attempts = len(self._slots) if fail_fast else max(4, 2 * len(self._slots))
+        eff_deadline = (
+            self._deadline_s
+            if per_call_deadline_s is None
+            else min(self._deadline_s, per_call_deadline_s)
+        )
         started = self._clock()
         for attempt in range(max_attempts):
-            slot = self._acquire(model, exclude, rotation_seed, attempt, last_exc, started)
-            remaining = self._deadline_s - (self._clock() - started)
+            slot = self._acquire(
+                model, exclude, rotation_seed, attempt, last_exc, started,
+                fail_fast=fail_fast, deadline_s=eff_deadline,
+            )
+            remaining = eff_deadline - (self._clock() - started)
             if remaining <= 5:
                 slot.lock.release()
-                raise GeminiError("GEMINI_DEADLINE", f"pool deadline {self._deadline_s:.0f}s exceeded")
+                raise GeminiError("GEMINI_DEADLINE", f"pool deadline {eff_deadline:.0f}s exceeded")
             try:
                 text, usage = slot.client.generate(
                     model=model,
