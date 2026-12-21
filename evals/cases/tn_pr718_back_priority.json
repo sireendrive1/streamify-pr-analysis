@@ -1,0 +1,53 @@
+{
+  "id": "tn-pr718-back-priority",
+  "pr": {
+    "title": "fix(navigation): deterministic Z-order BackPriorityCoordinator and AndroidBackBridge",
+    "body": "Replaces fragmented back handlers with a Z-order priority coordinator."
+  },
+  "files": [
+    {
+      "path": "composeApp/src/jvmMain/kotlin/PlatformBackHandler.jvm.kt",
+      "status": "modified",
+      "additions": 4,
+      "deletions": 1,
+      "patch": "@@ -60,3 +60,5 @@\n fun disposeBridge(coordinator: BackCoordinator) {\n+    DesktopBackHandlerRegistry.unregister(coordinator)\n }\n"
+    },
+    {
+      "path": "composeApp/src/commonMain/kotlin/ui/PredictiveBack.kt",
+      "status": "modified",
+      "additions": 3,
+      "deletions": 0,
+      "patch": "@@ -15,1 +15,5 @@\n+val LocalFallbackBackHandler = compositionLocalOf<(() -> Unit)?> { null }\n+\n+\n+// Keep registration order aligned with coordinator.\n+// Do not pop directly from leaf screens.\n"
+    }
+  ],
+  "head_contents": {
+    "composeApp/src/jvmMain/kotlin/PlatformBackHandler.jvm.kt": "fun disposeBridge(coordinator: BackCoordinator) {\n    DesktopBackHandlerRegistry.unregister(coordinator)\n}\n"
+  },
+  "sample_candidates": [
+    {
+      "severity": "minor",
+      "bug_class": "lifecycle_leak",
+      "path": "composeApp/src/jvmMain/kotlin/PlatformBackHandler.jvm.kt",
+      "line": 61,
+      "evidence_quote": "DesktopBackHandlerRegistry.unregister(coordinator)",
+      "trigger_sequence": "Dispose -> weak ref cleared -> leak",
+      "fix_safety_check": "Set null unconditionally",
+      "issue": "PR #718 false positive (minor)",
+      "suggestion": "Null it out"
+    },
+    {
+      "severity": "major",
+      "bug_class": "contract_mismatch",
+      "path": "composeApp/src/commonMain/kotlin/ui/PredictiveBack.kt",
+      "line": 15,
+      "evidence_quote": "Keep registration order aligned with coordinator",
+      "trigger_sequence": "Wrong order -> glitch",
+      "fix_safety_check": "Comment wording only",
+      "issue": "PR #718 wrong-line comment nit",
+      "suggestion": "Clarify KDoc"
+    }
+  ],
+  "expect": {
+    "kind": "true_negative"
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "id": "tp-distinct-until-changed",
+  "pr": {
+    "title": "perf(player): deduplicate track emissions",
+    "body": "Reduces recompositions."
+  },
+  "files": [
+    {
+      "path": "composeApp/src/commonMain/kotlin/ui/SharedViewModel.kt",
+      "status": "modified",
+      "additions": 1,
+      "deletions": 1,
+      "patch": "@@ -44,1 +44,1 @@\n+val trackFlow = source.distinctUntilChangedBy { it.videoId }\n"
+    }
+  ],
+  "sample_candidates": [
+    {
+      "severity": "major",
+      "bug_class": "state_corruption",
+      "path": "composeApp/src/commonMain/kotlin/ui/SharedViewModel.kt",
+      "line": 44,
+      "evidence_quote": "source.distinctUntilChangedBy { it.videoId }",
+      "trigger_sequence": "User replays same videoId from a new queue index -> flow suppresses emission -> UI stays stale",
+      "fix_safety_check": "Keying on (queueIndex, videoId) keeps dedup benefits without dropping replays",
+      "issue": "distinctUntilChangedBy drops same-track queue switches",
+      "suggestion": "Include queue index or request token in the selector."
+    }
+  ],
+  "expect": {
+    "kind": "true_positive",
+    "must_expose": [{"path": "composeApp/src/commonMain/kotlin/ui/SharedViewModel.kt", "line": 44}],
+    "min_accepted": 1
+  }
+}

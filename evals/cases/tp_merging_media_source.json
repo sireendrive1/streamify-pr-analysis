@@ -1,0 +1,34 @@
+{
+  "id": "tp-merging-media-source",
+  "pr": {
+    "title": "refactor(player): merge audio and video sources",
+    "body": "Combines media sources for playback."
+  },
+  "files": [
+    {
+      "path": "core/player/MergingMediaSourceFactory.kt",
+      "status": "modified",
+      "additions": 2,
+      "deletions": 2,
+      "patch": "@@ -10,2 +10,2 @@\n fun merge(video: MediaSource, audio: MediaSource) = MergingMediaSource(\n+    video, video\n )\n"
+    }
+  ],
+  "sample_candidates": [
+    {
+      "severity": "blocker",
+      "bug_class": "state_corruption",
+      "path": "core/player/MergingMediaSourceFactory.kt",
+      "line": 11,
+      "evidence_quote": "video, video",
+      "trigger_sequence": "merge(video, audio) called -> audio track dropped, video duplicated -> silent playback",
+      "fix_safety_check": "Passing (video, audio) preserves both streams without altering source ownership",
+      "issue": "MergingMediaSource receives video twice and drops audio",
+      "suggestion": "Pass `MergingMediaSource(video, audio)`."
+    }
+  ],
+  "expect": {
+    "kind": "true_positive",
+    "must_expose": [{"path": "core/player/MergingMediaSourceFactory.kt", "line": 11}],
+    "min_accepted": 1
+  }
+}

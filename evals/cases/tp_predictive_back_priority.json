@@ -1,0 +1,34 @@
+{
+  "id": "tp-predictive-back-priority",
+  "pr": {
+    "title": "fix(ui): register predictive back handler",
+    "body": "Wires sheet back handling."
+  },
+  "files": [
+    {
+      "path": "composeApp/src/commonMain/kotlin/ui/PredictiveBackHandler.kt",
+      "status": "modified",
+      "additions": 1,
+      "deletions": 1,
+      "patch": "@@ -31,1 +31,1 @@\n+coordinator.register(BackLayer.NAV, handler = sheetDismiss)\n"
+    }
+  ],
+  "sample_candidates": [
+    {
+      "severity": "major",
+      "bug_class": "contract_mismatch",
+      "path": "composeApp/src/commonMain/kotlin/ui/PredictiveBackHandler.kt",
+      "line": 31,
+      "evidence_quote": "coordinator.register(BackLayer.NAV, handler = sheetDismiss)",
+      "trigger_sequence": "Sheet opens over nav -> back press dispatches at NAV priority -> nav pops behind sheet",
+      "fix_safety_check": "Using BackLayer.SHEET respects Z-order without changing coordinator semantics",
+      "issue": "Sheet dismiss handler registered under BackLayer.NAV instead of BackLayer.SHEET",
+      "suggestion": "Register with `BackLayer.SHEET`."
+    }
+  ],
+  "expect": {
+    "kind": "true_positive",
+    "must_expose": [{"path": "composeApp/src/commonMain/kotlin/ui/PredictiveBackHandler.kt", "line": 31}],
+    "min_accepted": 1
+  }
+}

@@ -26,6 +26,13 @@ class Phase02Test(unittest.TestCase):
         self.assertEqual(env["MODEL_FILE"], "Qwen3.5-4B-Q4_K_M.gguf")
         self.assertTrue(env["GGUF_CACHE_KEY"].endswith("-00fe7986ff5f"))
 
+        critic_env = shell_lines(lock, "Q4_0", role="critic")
+        self.assertEqual(critic_env["MODEL_ROLE"], "critic")
+        self.assertEqual(critic_env["MODEL_FILE"], "Qwen3.5-9B-Q4_0.gguf")
+        self.assertEqual(critic_env["GGUF_CACHE_KEY"], "gguf-qwen35-9b-q4_0-17670346b426")
+        self.assertEqual(len(critic_env["MODEL_SHA256"]), 64)
+        self.assertGreater(int(critic_env["MODEL_SIZE"]), 5_000_000_000)
+
     def test_sha256_and_verify(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "m.gguf"

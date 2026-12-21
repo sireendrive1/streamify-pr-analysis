@@ -1,0 +1,34 @@
+{
+  "id": "tp-database-dao-nullable",
+  "pr": {
+    "title": "feat(db): sort recent plays query",
+    "body": "Adds ordering to recent tracks."
+  },
+  "files": [
+    {
+      "path": "core/data/src/commonMain/kotlin/db/DatabaseDao.kt",
+      "status": "modified",
+      "additions": 1,
+      "deletions": 1,
+      "patch": "@@ -28,1 +28,1 @@\n+fun latestPlayedAt(items: List<Track>) = items.maxBy { it.playedAt!! }\n"
+    }
+  ],
+  "sample_candidates": [
+    {
+      "severity": "major",
+      "bug_class": "null_crash",
+      "path": "core/data/src/commonMain/kotlin/db/DatabaseDao.kt",
+      "line": 28,
+      "evidence_quote": "items.maxBy { it.playedAt!! }",
+      "trigger_sequence": "Track with null playedAt exists -> force-unwrap throws KotlinNullPointerException",
+      "fix_safety_check": "Filtering non-null playedAt and using maxByOrNull avoids both null and empty-list crashes",
+      "issue": "Force-unwrap on nullable playedAt crashes on unplayed tracks",
+      "suggestion": "Use `items.filter { it.playedAt != null }.maxByOrNull { it.playedAt!! }`."
+    }
+  ],
+  "expect": {
+    "kind": "true_positive",
+    "must_expose": [{"path": "core/data/src/commonMain/kotlin/db/DatabaseDao.kt", "line": 28}],
+    "min_accepted": 1
+  }
+}

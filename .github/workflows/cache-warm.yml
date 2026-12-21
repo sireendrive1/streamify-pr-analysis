@@ -10,6 +10,12 @@ name: Cache Warm (Phase 0 spike)
 on:
   workflow_dispatch:
     inputs:
+      role:
+        description: Model role to warm (map=Qwen3.5-4B, critic=Qwen3.5-9B)
+        required: true
+        default: map
+        type: choice
+        options: [map, critic]
       quant:
         description: GGUF quant to warm
         required: true
@@ -37,6 +43,7 @@ jobs:
     runs-on: ${{ inputs.runner || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
+      ROLE_INPUT: ${{ inputs.role }}
       QUANT_INPUT: ${{ inputs.quant }}
     steps:
       - uses: actions/checkout@v4
@@ -65,7 +72,7 @@ jobs:
           fi
 
       - name: Select pinned model from lock
-        run: python3 -m analyzer.downloader shell --quant "${QUANT_INPUT:-Q4_K_M}" >> "$GITHUB_ENV"
+        run: python3 -m analyzer.downloader shell --role "${ROLE_INPUT:-map}" --quant "${QUANT_INPUT:-}" >> "$GITHUB_ENV"
 
       - id: gguf-cache
         uses: actions/cache/restore@v4
@@ -75,10 +82,10 @@ jobs:
 
       - name: Download + verify GGUF (cache miss only)
         if: steps.gguf-cache.outputs.cache-hit != 'true'
-        run: python3 -m analyzer.downloader fetch --quant "${QUANT_INPUT:-Q4_K_M}"
+        run: python3 -m analyzer.downloader fetch --role "${ROLE_INPUT:-map}" --quant "${QUANT_INPUT:-}"
 
       - name: Verify GGUF hash
-        run: python3 -m analyzer.downloader verify --quant "${QUANT_INPUT:-Q4_K_M}"
+        run: python3 -m analyzer.downloader verify --role "${ROLE_INPUT:-map}" --quant "${QUANT_INPUT:-}"
 
       - id: llama-cache
         uses: actions/cache/restore@v4

@@ -1,0 +1,20 @@
+{
+  "id": "tn-pr713-workflow-pin",
+  "pr": {
+    "title": "chore(ci): bump pr-analysis-dispatch ref to v1.1.0",
+    "body": "Pin update only."
+  },
+  "files": [
+    {
+      "path": ".github/workflows/pr-analysis-dispatch.yml",
+      "status": "modified",
+      "additions": 1,
+      "deletions": 1,
+      "patch": "@@ -10,1 +10,1 @@\n-  ref: \"v1.0.0\"\n+  ref: \"v1.1.0\"\n"
+    }
+  ],
+  "sample_candidates": [],
+  "expect": {
+    "kind": "true_negative"
+  }
+}

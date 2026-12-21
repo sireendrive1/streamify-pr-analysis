@@ -243,7 +243,7 @@ jobs:
 
       - name: Select pinned model from lock
         if: steps.win.outputs.winner == 'true'
-        run: python3 -m analyzer.downloader shell --quant "$QUANT_INPUT" >> "$GITHUB_ENV"
+        run: python3 -m analyzer.downloader shell --role critic --quant "$QUANT_INPUT" >> "$GITHUB_ENV"
 
       - name: Restore GGUF cache (restore-only)
         if: steps.win.outputs.winner == 'true'
@@ -326,7 +326,7 @@ jobs:
         probe: [1, 2, 3, 4, 5, 6]
     env:
       HEAD_SHA: ${{ inputs.head_sha }}
-      QUANT_INPUT: Q4_K_M
+      QUANT_INPUT: Q4_0
     steps:
       - name: Fast-discard gate (AVX-512 only, prefer Zen 5)
         id: cpu
@@ -416,7 +416,7 @@ jobs:
 
       - name: Select pinned model from lock
         if: steps.win.outputs.winner == 'true'
-        run: python3 -m analyzer.downloader shell --quant "$QUANT_INPUT" >> "$GITHUB_ENV"
+        run: python3 -m analyzer.downloader shell --role critic --quant "$QUANT_INPUT" >> "$GITHUB_ENV"
 
       - name: Restore GGUF cache (restore-only)
         if: steps.win.outputs.winner == 'true'
