@@ -1,56 +1,112 @@
 # streamify-pr-analysis
 
-Dedicated PR analysis service for `meraxes89/streamify-apk` — see RFC-011
-in that repo (`docs/rfc/RFC-011-dedicated-pr-analysis-service.md`) for the
-full architecture, decisions, and Phase-0 exit criteria.
+Dedicated PR analysis service for `meraxes89/streamify-apk` — see RFC-011 in
+that repo (`docs/rfc/RFC-011-dedicated-pr-analysis-service.md`) for the
+two-App security boundary and rollout contract.
 
-## Status: Phase 0.1 (local scaffold, no remote yet)
+Advisory only: maintains one sticky PR comment (`<!-- streamify-ai-pr-review:v1 -->`),
+never approves, never blocks merge, and never pushes commits.
 
-- [x] Read-only GitHub API fetcher + unified-diff parser (`analyzer/fetcher.py`)
-- [x] Stage-0 Review Packet builder: deterministic signals, Sxx-invariant
-      extraction, enclosing-context (Tier-2-lite regex; Tree-sitter in 0.2),
-      risk-prioritized line-numbered hunks, `VALID_LINES`, elision markers,
-      nonce fenced untrusted metadata (`analyzer/packet.py`)
-- [x] Grounding validator: path/line/evidence_quote must match the real diff
-      (`analyzer/validate.py`)
-- [x] Sanitizer + sticky-comment renderer (`analyzer/render.py`)
-- [x] System prompt draft (`prompts/review-system.md`)
-- [x] Phase 0.2 draft (local, unexecuted): pinned model lock
-      (`config/model.lock.json`, HF revision + sizes + SHA-256 verified
-      2026-12-20), single-file downloader/verifier, env-scrubbed spike
-      runner, `cache-warm.yml` (sole cache writer) + `pr-analysis-spike.yml`
-      (restore-only, artifact-only, never posts a comment)
-- [ ] Phase 0.2 execution: after this repo exists on GitHub — run Cache Warm
-      once per quant/runner, then the Arm-vs-x64 × model A/B golden replay
-- [ ] Phase 0.3: two GitHub Apps + Streamify thin trigger (after spike passes)
+## Architecture (`v1.4.0`)
 
-No model calls, no comment posting, and no GitHub write access in Phase 0.1.
-The packet CLI optionally reads a public PR via the API; a token, if used,
-comes only from the `GH_TOKEN`/`GITHUB_TOKEN` environment variable.
+Asymmetric **Plan -> Map (4B) -> Adversarial Critic & Reduce (9B) -> Merge**
+pipeline running on GitHub Actions `ubuntu-latest` with portable **AVX-512
+VNNI+BF16** binaries (`ggml-org/llama.cpp` `v1.2.0`, `--no-mmproj`).
 
-## Run tests
+```text
+Streamify PR Event (workflow_dispatch pinned to v1.4.0)
+  -> Job 1: plan   (Python, ~10s)   dedupe, static checks, PR Contract Header, coupled shards
+  -> Job 2: analyze (1-6 AVX-512)   Qwen3.5-4B (Q4_K_M) -> candidates[] + file_facts[]
+  -> Job 3: critic  (1 Zen 5)       Ornith-1.5-9B (Q4_K_M) -> adversarial verify + 3-bullet summary
+  -> Job 4: merge   (Python, ~5s)   union coverage, Audit footer, upsert 1 sticky comment
+```
+
+### Models (pinned in `config/model.lock.json`)
+
+| Role | Model | Quant | Size | Purpose |
+|---|---|---|---|---|
+| **Map** | `unsloth/Qwen3.5-4B-GGUF` | `Q4_K_M` | `2.74 GB` | Scans disjoint shard hunks, emits `candidates[]` + 1-line `file_facts[]` |
+| **Critic & Reduce** | `ornith-ai/Ornith-1.5-9B-GGUF` | `Q4_K_M` | `5.78 GB` | Prosecutes top 8 candidates against `+/-25` lines + referenced defs (`thinking ON`, `--reasoning-budget 250`), then emits 1 crisp 3-bullet summary (`thinking OFF`, strict JSON schema) |
+
+Both models are single-file GGUF downloads verified by exact Hugging Face
+revision, byte size, and SHA-256. No `mmproj` vision weights are loaded.
+
+### Key Pipeline Guarantees
+
+- **Zero token overlap / strict disjoint sharding:** Up to `6` parallel shards
+  (`<= 3,500` est. code tok -> `1` shard; else `ceil(tok / 3,800)`, capped at
+  `6`). `P3` docs do not trigger extra shards. Coupled files (imports & shared
+  CamelCase types) stay together in **Shard 0**.
+- **Hardware-weighted sizing (Zen 5 first):** Probes require `avx512f` +
+  `avx512_vnni` + `avx512_bf16`. `AuthenticAMD` family `26` (Zen 5) hosts sort
+  first (claiming Shard 0 and Critic) and receive `4,500` tok budgets; standard
+  AVX-512 hosts receive `3,000` tok budgets.
+- **Precision floor & strict grounding (`analyzer/validate.py`):**
+  - Only `blocker` and `major` severities (`minor`/`low`/`medium` dropped).
+  - Strict 7 bug classes: `race_condition`, `lifecycle_leak`, `null_crash`,
+    `state_corruption`, `contract_mismatch`, `resource_leak`, `security`.
+  - `evidence_quote` must match within `line +/- 1` and cannot be comment-only
+    or import-only.
+  - Non-empty `trigger_sequence` and `fix_safety_check` required.
+- **Deterministic Stage 0 checks (`analyzer/static_checks.py`):** Zero-token
+  KMP `expect`/`actual` parity and migration straggler scanning (`>= 3` files).
+- **Adversarial Critic (`analyzer/critic.py`):** Presumption-of-innocence
+  verification (`KEEP` requires `high`/`medium` confidence). Rejections log
+  explicit codes (`FACTUAL_ERROR`, `FIX_REGRESSION`, `WRONG_LINE`, `STYLE_NIT`,
+  `UNPROVEN_CONTRADICTION`) in the collapsed `<details><summary>Audit</summary>`
+  footer. Timeouts and bad JSON fail closed (drop).
+- **Scrubbed inference env:** `REVIEWER_APP` tokens are minted only for `plan`,
+  packet fetch, and `merge`. Every `llama-cli` invocation runs with `PATH` and
+  `LD_LIBRARY_PATH` only — no GitHub tokens enter inference.
+
+## Repository Layout
+
+```text
+analyzer/
+  cli.py           # --plan-only shard planning & per-shard packet builder
+  comment.py       # sticky comment lookup, early dedupe, and upsert
+  context.py       # symbol/import parser, PR Contract Header, coupled clustering, hydration
+  critic.py        # Stage 2 Adversarial Critic & Stage 3 Reduce runner
+  downloader.py    # pinned GGUF selector/verifier (--role map|critic)
+  fetcher.py       # read-only GitHub API fetcher + unified diff parser
+  gate.py          # circuit breaker (12/hr, 60/day) + cache presence check
+  merge.py         # fan-in merger, union coverage, Audit footer builder
+  packet.py        # 4-tier packetizer, hardware-weighted shard planning
+  render.py        # markdown sanitizer + sticky comment renderer
+  spike.py         # scrubbed llama-cli runner (live streaming + SIGINT flush)
+  static_checks.py # KMP expect/actual parity & migration straggler scanner
+  validate.py      # precision floor & line+/-1 grounding validator
+config/model.lock.json
+prompts/           # review-system.md, critic-system.md, reduce-system.md
+evals/             # golden eval suite (run_eval.py + cases/*.json)
+tests/             # unit test suite (60 tests)
+.github/workflows/
+  cache-warm.yml   # sole cache writer (role=map|critic, portable AVX-512 VNNI+BF16)
+  pr-analysis.yml  # production 4-job pipeline (plan -> analyze -> critic -> merge)
+```
+
+## Verify Locally
 
 ```bash
+# Unit tests
 python3 -m unittest discover -s tests -v
+
+# Golden eval suite (deterministic dry run)
+python3 -m evals.run_eval --dry-run
+
+# Offline packet build
+python3 -m analyzer.cli --fixture examples/fixtures/clean-control.json --out-dir out
+
+# Live public PR packet (read-only; token optional via env)
+GH_TOKEN=… python3 -m analyzer.cli --repo meraxes89/streamify-apk --pr 718 --out-dir out --plan-only
 ```
 
-## Build a packet for a PR (read-only)
+## Cache Warming
 
-```bash
-# offline fixture (no network):
-python3 -m analyzer.cli --fixture examples/fixture.json --out-dir out
+`cache-warm.yml` is the **only** cache writer; `pr-analysis.yml` is restore-only.
 
-# live public PR (token optional, env only):
-GH_TOKEN=… python3 -m analyzer.cli --repo meraxes89/streamify-apk --pr 709 --out-dir out
-```
-
-Outputs `out/packet.md` (the model-facing packet) and `out/packet.json`
-(`VALID_LINES`, shown lines, elision info for the validator).
-
-## Local-only git hygiene
-
-This repo is intentionally separate from any `meraxes89` checkout: its git
-identity is `--local` (set before first commit), its remote (once the bot
-owner handle is chosen) contains no embedded credential, and `gh` runs
-against it use an isolated `GH_CONFIG_DIR`. Runtime credentials for the
-service are the two GitHub Apps from RFC-011 — never a personal PAT.
+- **Map (4B):** run `cache-warm.yml` with `role=map`, `quant=Q4_K_M`
+- **Critic (9B):** run `cache-warm.yml` with `role=critic`, `quant=Q4_K_M`
+- Combined cache footprint: `2.74 GB` (4B) + `5.78 GB` (Ornith-1.5-9B) +
+  `~0.1 GB` (`llama.cpp`) ≈ `8.6 GB` (stays under GitHub's `10 GB` repo cap
+  when unused legacy caches are pruned).
