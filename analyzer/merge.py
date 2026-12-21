@@ -39,6 +39,7 @@ def merge_shard_records(records: list[dict], *, head_sha: str = "",
                         dropped_files: list[str] | None = None,
                         fallback_status: str = "",
                         reduced_summary: str = "",
+                        verified_findings: list[dict] | None = None,
                         critic_rejected: list[dict] | None = None,
                         stage_latencies: dict | None = None) -> tuple[dict, str]:
     """Merge 0..N shard records into one (merged_record, comment_markdown)."""
@@ -107,6 +108,8 @@ def merge_shard_records(records: list[dict], *, head_sha: str = "",
             seen_keys.add(key)
             merged_findings.append(f)
 
+    if verified_findings is not None:
+        merged_findings = list(verified_findings)
     merged_findings.sort(
         key=lambda f: (SEVERITY_ORDER.get(str(f.get("severity") or ""), 9),
                        str(f.get("path") or ""),
@@ -205,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Merge shard-result.json artifacts into one sticky comment.")
     ap.add_argument("--input-dir", required=True, help="Directory searched recursively for spike-result.json.")
     ap.add_argument("--plan-json", default="", help="Optional shard-plan.json for total_files/dropped_files.")
+    ap.add_argument("--critic-json", default="", help="Optional critic-result.json from Stage 2/3.")
     ap.add_argument("--out-dir", default="merged")
     ap.add_argument("--head-sha", default="")
     ap.add_argument("--fallback-status", default="")
@@ -223,6 +227,18 @@ def main(argv: list[str] | None = None) -> int:
         total_files = int(plan.get("total_files") or 0)
         dropped_files = list(plan.get("dropped_files") or [])
 
+    reduced_summary = ""
+    verified_findings: list[dict] | None = None
+    critic_rejected: list[dict] | None = None
+    stage_latencies: dict | None = None
+    if args.critic_json and Path(args.critic_json).exists():
+        critic = json.loads(Path(args.critic_json).read_text(encoding="utf-8"))
+        if critic.get("status") == "OK":
+            reduced_summary = str(critic.get("reduced_summary") or "")
+            verified_findings = list(critic.get("kept_findings") or [])
+            critic_rejected = list(critic.get("rejected") or [])
+            stage_latencies = dict(critic.get("latencies") or {})
+
     merged, comment = merge_shard_records(
         records,
         head_sha=args.head_sha,
@@ -230,6 +246,10 @@ def main(argv: list[str] | None = None) -> int:
         total_files=total_files,
         dropped_files=dropped_files,
         fallback_status=args.fallback_status,
+        reduced_summary=reduced_summary,
+        verified_findings=verified_findings,
+        critic_rejected=critic_rejected,
+        stage_latencies=stage_latencies,
     )
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)

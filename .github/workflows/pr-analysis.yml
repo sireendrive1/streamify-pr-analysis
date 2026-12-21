@@ -146,24 +146,36 @@ jobs:
         id: cpu
         run: |
           CPU_NAME=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | xargs || echo "unknown")
-          echo "Host CPU: $CPU_NAME (probe ${{ matrix.probe }})"
+          VENDOR=$(grep -m1 "vendor_id" /proc/cpuinfo | cut -d: -f2 | xargs || echo "")
+          FAMILY=$(grep -m1 "cpu family" /proc/cpuinfo | cut -d: -f2 | xargs || echo "0")
+          echo "Host CPU: $CPU_NAME (vendor=$VENDOR family=$FAMILY probe ${{ matrix.probe }})"
           if grep -qw avx512f /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo && grep -qw avx512_bf16 /proc/cpuinfo; then
+            TIER="std"
+            if [ "$VENDOR" = "AuthenticAMD" ] && [ "$FAMILY" = "26" ]; then
+              TIER="zen5"
+            fi
             echo "matched=true" >> "$GITHUB_OUTPUT"
-            echo "AVX-512 (VNNI+BF16) ACQUIRED on $CPU_NAME"
-            echo "AVX-512 (VNNI+BF16) acquired: \`$CPU_NAME\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "tier=$TIER" >> "$GITHUB_OUTPUT"
+            echo "AVX-512 (VNNI+BF16, tier=$TIER) ACQUIRED on $CPU_NAME"
+            echo "AVX-512 (VNNI+BF16, tier=\`$TIER\`) acquired: \`$CPU_NAME\`" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "matched=false" >> "$GITHUB_OUTPUT"
+            echo "tier=none" >> "$GITHUB_OUTPUT"
             echo "No AVX-512 VNNI+BF16 ($CPU_NAME) — fast-discarding."
             echo "Fast-discarded (no AVX-512 VNNI+BF16): \`$CPU_NAME\`" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # Distinct step name read by peer probes via actions:read so up to
-      # SHARD_COUNT AVX-512 hosts get disjoint slots 0..K-1.
+      # Distinct step names read by peer probes via actions:read so Zen 5
+      # hosts always sort ahead of standard AVX-512 hosts (Slot 0 = Zen 5).
+      - name: AVX512_ZEN5
+        if: steps.cpu.outputs.tier == 'zen5'
+        run: echo "probe=${{ matrix.probe }} matched avx512 zen5"
+
       - name: AVX512_MATCH
         if: steps.cpu.outputs.matched == 'true'
         run: echo "probe=${{ matrix.probe }} matched avx512f"
 
-      - name: Elect up to K AVX-512 winners
+      - name: Elect up to K AVX-512 winners (Zen 5 first)
         id: win
         if: steps.cpu.outputs.matched == 'true'
         env:
@@ -187,11 +199,20 @@ jobs:
           data = json.loads(urllib.request.urlopen(req, timeout=20).read())
           candidates = []
           for j in data.get("jobs", []):
+              matched = False
+              is_zen5 = False
+              done_at = "9999"
               for s in j.get("steps", []):
+                  if s.get("name") == "AVX512_ZEN5" and s.get("conclusion") == "success":
+                      is_zen5 = True
                   if s.get("name") == "AVX512_MATCH" and s.get("conclusion") == "success":
-                      candidates.append((s.get("completed_at") or "9999", j["id"], j["name"]))
+                      matched = True
+                      done_at = s.get("completed_at") or "9999"
+              if matched:
+                  tier_rank = 0 if is_zen5 else 1
+                  candidates.append((tier_rank, done_at, j["id"], j["name"]))
           candidates.sort()
-          winners = [name for _ts, _jid, name in candidates[:k]]
+          winners = [name for _tr, _ts, _jid, name in candidates[:k]]
           if my_name in winners:
               slot = winners.index(my_name)
               print("winner=true")
@@ -256,10 +277,11 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.mint-fetch.outputs.token }}
           SLOT: ${{ steps.win.outputs.slot }}
+          CPU_TIER: ${{ steps.cpu.outputs.tier }}
         run: >-
           python3 -m analyzer.cli
           --repo "$TARGET_REPO" --pr "$PR_NUMBER"
-          --out-dir out --budget-tokens 5000
+          --out-dir out --cpu-tier "$CPU_TIER"
           --shard-plan plan/shard-plan.json --shard-index "$SLOT"
 
       - name: Gate (circuit breaker + cache presence)
@@ -291,9 +313,147 @@ jobs:
             out/packet.md
           retention-days: 7
 
+  critic:
+    name: "Critic & Reduce (probe ${{ matrix.probe }})"
+    needs: [plan, analyze]
+    if: always() && needs.plan.outputs.duplicate != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        probe: [1, 2, 3, 4, 5, 6]
+    env:
+      HEAD_SHA: ${{ inputs.head_sha }}
+      QUANT_INPUT: Q4_K_M
+    steps:
+      - name: Fast-discard gate (AVX-512 only, prefer Zen 5)
+        id: cpu
+        run: |
+          CPU_NAME=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | xargs || echo "unknown")
+          VENDOR=$(grep -m1 "vendor_id" /proc/cpuinfo | cut -d: -f2 | xargs || echo "")
+          FAMILY=$(grep -m1 "cpu family" /proc/cpuinfo | cut -d: -f2 | xargs || echo "0")
+          if grep -qw avx512f /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo && grep -qw avx512_bf16 /proc/cpuinfo; then
+            TIER="std"
+            if [ "$VENDOR" = "AuthenticAMD" ] && [ "$FAMILY" = "26" ]; then
+              TIER="zen5"
+            fi
+            echo "matched=true" >> "$GITHUB_OUTPUT"
+            echo "tier=$TIER" >> "$GITHUB_OUTPUT"
+            echo "Critic AVX-512 (tier=$TIER): $CPU_NAME"
+          else
+            echo "matched=false" >> "$GITHUB_OUTPUT"
+            echo "tier=none" >> "$GITHUB_OUTPUT"
+            echo "Fast-discarded (no AVX-512 VNNI+BF16): $CPU_NAME"
+          fi
+
+      - name: CRITIC_ZEN5
+        if: steps.cpu.outputs.tier == 'zen5'
+        run: echo "probe=${{ matrix.probe }} zen5"
+
+      - name: CRITIC_MATCH
+        if: steps.cpu.outputs.matched == 'true'
+        run: echo "probe=${{ matrix.probe }} matched"
+
+      - name: Elect 1 Critic winner (Zen 5 first)
+        id: win
+        if: steps.cpu.outputs.matched == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MY_JOB_NAME: "Critic & Reduce (probe ${{ matrix.probe }})"
+        run: |
+          sleep 3
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, urllib.request
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          my_name = os.environ["MY_JOB_NAME"]
+          tok = os.environ["GH_TOKEN"]
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
+              headers={"Accept": "application/vnd.github+json",
+                       "Authorization": f"Bearer {tok}",
+                       "X-GitHub-Api-Version": "2022-11-28"},
+          )
+          data = json.loads(urllib.request.urlopen(req, timeout=20).read())
+          candidates = []
+          for j in data.get("jobs", []):
+              matched = False
+              is_zen5 = False
+              done_at = "9999"
+              for s in j.get("steps", []):
+                  if s.get("name") == "CRITIC_ZEN5" and s.get("conclusion") == "success":
+                      is_zen5 = True
+                  if s.get("name") == "CRITIC_MATCH" and s.get("conclusion") == "success":
+                      matched = True
+                      done_at = s.get("completed_at") or "9999"
+              if matched:
+                  candidates.append((0 if is_zen5 else 1, done_at, j["id"], j["name"]))
+          candidates.sort()
+          winner = candidates[0][3] if candidates else ""
+          print(f"winner={'true' if my_name == winner else 'false'}")
+          PY
+
+      - uses: actions/checkout@v4
+        if: steps.win.outputs.winner == 'true'
+      - uses: actions/setup-python@v5
+        if: steps.win.outputs.winner == 'true'
+        with:
+          python-version: "3.12"
+
+      - id: arch
+        if: steps.win.outputs.winner == 'true'
+        run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
+
+      - name: Download all shard results
+        if: steps.win.outputs.winner == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-result-*
+          path: shard-results
+
+      - name: Select pinned model from lock
+        if: steps.win.outputs.winner == 'true'
+        run: python3 -m analyzer.downloader shell --quant "$QUANT_INPUT" >> "$GITHUB_ENV"
+
+      - name: Restore GGUF cache (restore-only)
+        if: steps.win.outputs.winner == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: models
+          key: ${{ env.GGUF_CACHE_KEY }}
+
+      - name: Restore llama.cpp cache (restore-only)
+        if: steps.win.outputs.winner == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache-llama
+          key: llamacpp-v1.2.0-linux-${{ steps.arch.outputs.arch }}-avx512-vnni-bf16-v1
+
+      - name: Run Stage 2 Adversarial Critic & Stage 3 Reduce (scrubbed env)
+        if: steps.win.outputs.winner == 'true'
+        run: |
+          mkdir -p shard-results
+          python3 -u -m analyzer.critic \
+            --input-dir shard-results \
+            --llama-cli .cache-llama/llama-cli \
+            --model "models/$MODEL_FILE" \
+            --out-dir critic-out \
+            --stream
+
+      - name: Upload critic result artifact
+        if: always() && steps.win.outputs.winner == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: critic-result
+          path: critic-out/critic-result.json
+          retention-days: 7
+
   merge:
     name: "Merge shards & post sticky comment"
-    needs: [plan, analyze]
+    needs: [plan, analyze, critic]
     if: always() && needs.plan.outputs.duplicate != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -322,6 +482,13 @@ jobs:
           pattern: shard-result-*
           path: shard-results
 
+      - name: Download critic result
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: critic-result
+          path: critic
+
       - name: Merge shard results into one sticky comment
         run: |
           mkdir -p shard-results
@@ -329,8 +496,12 @@ jobs:
           if [ -f plan/shard-plan.json ]; then
             PLAN_ARG="--plan-json plan/shard-plan.json"
           fi
+          CRITIC_ARG=""
+          if [ -f critic/critic-result.json ]; then
+            CRITIC_ARG="--critic-json critic/critic-result.json"
+          fi
           python3 -m analyzer.merge \
-            --input-dir shard-results $PLAN_ARG \
+            --input-dir shard-results $PLAN_ARG $CRITIC_ARG \
             --out-dir merged \
             --head-sha "$HEAD_SHA" \
             --fallback-status "NO_AVX512_RUNNER"
