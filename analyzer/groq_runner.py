@@ -1,26 +1,32 @@
-"""Single-account Groq fast-lane runner for v1.4.0 PR analysis.
+"""Groq fast-lane runner for v1.4.0 PR analysis (multi-key pool).
 
 Executes Stage 1 (Map), Stage 2 (Adversarial Critic), and Stage 3 (Reduce)
 against Groq's OpenAI-compatible Chat Completions endpoint using pure stdlib
-HTTP. Emits the exact same artifact schemas as analyzer.spike and
-analyzer.critic so analyzer.merge requires zero changes.
+HTTP, spreading calls across every configured key via analyzer.groq_pool
+(KeyPool): one worker per key, tasks rerouted when a key rate-limits, dies,
+or exhausts its daily quota. Emits the exact same artifact schemas as
+analyzer.spike and analyzer.critic so analyzer.merge requires zero changes.
 
-Uses a single GROQ_API_KEY from the environment (no multi-account rotation).
-On missing key, HTTP 429, timeout, auth failure, or invalid Map JSON, exits 0
+Keys come from the environment, in slot order: GROQ_API_KEY (slot 1,
+legacy), then GROQ_API_KEY_1..GROQ_API_KEY_6 (slot 1 is taken from
+GROQ_API_KEY_1 when GROQ_API_KEY is unset). Empty slots are skipped. On
+missing keys, all-keys-exhausted, timeout, or invalid Map JSON, exits 0
 with ok=false in $GITHUB_OUTPUT so the workflow falls back automatically to
 the local AVX-512 Zen 5 pipeline.
 """
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Callable
+from typing import Any, TypeVar
 
 from .context import hydrate_candidate_context
 from .critic import (
@@ -40,20 +46,43 @@ GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_MAP_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_CRITIC_MODEL = "openai/gpt-oss-120b"
 DEFAULT_TIMEOUT_S = 60
+DEFAULT_POOL_DEADLINE_S = 150.0
 MAX_RETRY_WAIT_S = 15.0
 MIN_REQUEST_GAP_S = 1.0
 DEFAULT_MAP_MAX_TOKENS = 1200
 DEFAULT_CRITIC_MAX_TOKENS = 700
 DEFAULT_REDUCE_MAX_TOKENS = 300
+MAX_GROQ_KEY_SLOTS = 6
 
 
 class GroqFallbackError(RuntimeError):
-    """Signals that Groq cannot complete this run and AVX-512 should take over."""
+    """Signals that Groq cannot complete (this call / this run).
 
-    def __init__(self, reason: str, detail: str = "") -> None:
+    The pool reads the routing attributes: `auth`/`daily` disable the key,
+    `model_missing` disables the (key, model) pair, `retryable` failures
+    reroute the task to another key. Without a pool, any raise means the
+    lane falls back to AVX-512.
+    """
+
+    def __init__(
+        self,
+        reason: str,
+        detail: str = "",
+        *,
+        retry_after_s: float = 0.0,
+        daily: bool = False,
+        auth: bool = False,
+        retryable: bool = False,
+        model_missing: bool = False,
+    ) -> None:
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
         self.detail = detail
+        self.retry_after_s = retry_after_s
+        self.daily = daily
+        self.auth = auth
+        self.retryable = retryable
+        self.model_missing = model_missing
 
 
 def _parse_reset_seconds(value: str | None) -> float:
@@ -79,6 +108,15 @@ def _parse_reset_seconds(value: str | None) -> float:
     return total
 
 
+def _parse_int_header(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(float(value.strip()))
+    except (ValueError, AttributeError):
+        return None
+
+
 def _default_transport(
     url: str,
     headers: dict[str, str],
@@ -95,7 +133,7 @@ def _default_transport(
         payload = exc.read().decode("utf-8", "replace") if exc.fp else ""
         return exc.code, resp_headers, payload
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise GroqFallbackError("GROQ_NETWORK_ERROR", str(exc)) from exc
+        raise GroqFallbackError("GROQ_NETWORK_ERROR", str(exc), retryable=True) from exc
 
 
 class GroqClient:
@@ -124,8 +162,21 @@ class GroqClient:
         self._last_call_ts = 0.0
         self._remaining_requests: int | None = None
         self._remaining_tokens: int | None = None
+        self._limit_requests: int | None = None
+        self._limit_tokens: int | None = None
         self._reset_requests_s = 0.0
         self._reset_tokens_s = 0.0
+
+    def rate_snapshot(self) -> dict:
+        """Last known rate-limit state (limits learned from response headers)."""
+        return {
+            "remaining_requests": self._remaining_requests,
+            "remaining_tokens": self._remaining_tokens,
+            "limit_requests": self._limit_requests,
+            "limit_tokens": self._limit_tokens,
+            "reset_requests_s": self._reset_requests_s,
+            "reset_tokens_s": self._reset_tokens_s,
+        }
 
     def _pace_before_call(self, est_total_tokens: int) -> None:
         now = self._clock()
@@ -145,6 +196,8 @@ class GroqClient:
                 "GROQ_RATE_LIMIT",
                 f"remaining_req={self._remaining_requests} remaining_tok={self._remaining_tokens} "
                 f"reset_s={wait_s:.1f}s > {MAX_RETRY_WAIT_S}s",
+                retry_after_s=wait_s,
+                retryable=True,
             )
         if wait_s > 0:
             if self._stream:
@@ -152,18 +205,18 @@ class GroqClient:
             self._sleep(wait_s)
 
     def _update_rate_limits(self, headers: dict[str, str]) -> None:
-        req_rem = headers.get("x-ratelimit-remaining-requests")
-        tok_rem = headers.get("x-ratelimit-remaining-tokens")
-        if req_rem is not None:
-            try:
-                self._remaining_requests = int(req_rem)
-            except ValueError:
-                pass
-        if tok_rem is not None:
-            try:
-                self._remaining_tokens = int(tok_rem)
-            except ValueError:
-                pass
+        self._remaining_requests = _parse_int_header(
+            headers.get("x-ratelimit-remaining-requests")
+        ) if headers.get("x-ratelimit-remaining-requests") is not None else self._remaining_requests
+        self._remaining_tokens = _parse_int_header(
+            headers.get("x-ratelimit-remaining-tokens")
+        ) if headers.get("x-ratelimit-remaining-tokens") is not None else self._remaining_tokens
+        self._limit_requests = _parse_int_header(
+            headers.get("x-ratelimit-limit-requests")
+        ) if headers.get("x-ratelimit-limit-requests") is not None else self._limit_requests
+        self._limit_tokens = _parse_int_header(
+            headers.get("x-ratelimit-limit-tokens")
+        ) if headers.get("x-ratelimit-limit-tokens") is not None else self._limit_tokens
         self._reset_requests_s = _parse_reset_seconds(headers.get("x-ratelimit-reset-requests"))
         self._reset_tokens_s = _parse_reset_seconds(headers.get("x-ratelimit-reset-tokens"))
 
@@ -205,6 +258,7 @@ class GroqClient:
             if status == 429:
                 snippet = raw[:240].replace("\n", " ")
                 retry_after = _parse_reset_seconds(resp_headers.get("retry-after")) or self._reset_tokens_s
+                daily = "tokens per day" in snippet.lower() or "requests per day" in snippet.lower()
                 if self._stream:
                     print(
                         f"[groq] HTTP 429 retry_after={retry_after:.2f}s "
@@ -212,18 +266,33 @@ class GroqClient:
                         f"body={snippet}",
                         flush=True,
                     )
-                if attempt == 0 and 0 < retry_after <= MAX_RETRY_WAIT_S and "tokens per day" not in snippet.lower() and "requests per day" not in snippet.lower():
+                if attempt == 0 and 0 < retry_after <= MAX_RETRY_WAIT_S and not daily:
                     if self._stream:
                         print(f"[groq] retrying once after {max(1.0, retry_after):.1f}s", flush=True)
                     self._sleep(max(1.0, retry_after))
                     continue
-                raise GroqFallbackError("GROQ_RATE_LIMIT", f"HTTP 429 (retry_after={retry_after:.2f}s): {snippet}")
+                raise GroqFallbackError(
+                    "GROQ_RATE_LIMIT",
+                    f"HTTP 429 (retry_after={retry_after:.2f}s): {snippet}",
+                    retry_after_s=retry_after,
+                    daily=daily,
+                    retryable=True,
+                )
 
             if status in (401, 403):
-                raise GroqFallbackError("GROQ_AUTH_ERROR", f"HTTP {status}")
+                raise GroqFallbackError("GROQ_AUTH_ERROR", f"HTTP {status}", auth=True)
             if status >= 400:
                 snippet = raw[:200].replace("\n", " ")
-                raise GroqFallbackError(f"GROQ_HTTP_{status}", snippet)
+                low = snippet.lower()
+                model_missing = status == 404 or "model_not_found" in low or (
+                    "model" in low and ("not found" in low or "does not exist" in low or "not supported" in low)
+                )
+                raise GroqFallbackError(
+                    f"GROQ_HTTP_{status}",
+                    snippet,
+                    retryable=status >= 500,
+                    model_missing=model_missing,
+                )
 
             try:
                 data = json.loads(raw)
@@ -241,12 +310,67 @@ class GroqClient:
                 )
             return content, usage
 
-        raise GroqFallbackError("GROQ_RATE_LIMIT", "retries exhausted")
+        raise GroqFallbackError("GROQ_RATE_LIMIT", "retries exhausted", retryable=True)
+
+
+def collect_api_keys(env: Mapping[str, str] | None = None) -> list[str]:
+    """Ordered, de-duplicated Groq keys from the environment (slot order)."""
+    env = os.environ if env is None else env
+    ordered: list[str] = []
+    names = ["GROQ_API_KEY"] + [f"GROQ_API_KEY_{i}" for i in range(1, MAX_GROQ_KEY_SLOTS + 1)]
+    for name in names:
+        value = (env.get(name) or "").strip()
+        if value and value not in ordered:
+            ordered.append(value)
+    return ordered
+
+
+def _resolve_pool(client, clients, pool, deadline_s: float):
+    # Deferred import: groq_pool imports GroqClient/GroqFallbackError from here.
+    from .groq_pool import KeyPool
+
+    if pool is not None:
+        return pool
+    if clients:
+        return KeyPool(list(clients), deadline_s=deadline_s)
+    if client is not None:
+        return KeyPool([client], deadline_s=deadline_s)
+    raise GroqFallbackError("NO_GROQ_KEY", "no Groq client or keys configured")
+
+
+_T = TypeVar("_T")
+
+
+def _run_indexed(task_fns: list[Callable[[], _T]], *, max_workers: int) -> list[_T]:
+    """Run tasks concurrently (bounded workers), return results in submission order.
+
+    The first exception (in completion order) cancels pending tasks and
+    propagates -- stage barriers mean later stages never start after a
+    lane-fatal error, mirroring the old sequential fail-fast behavior.
+    """
+    if not task_fns:
+        return []
+    if max_workers <= 1:
+        return [fn() for fn in task_fns]
+    results: list[Any] = [None] * len(task_fns)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        futures = {executor.submit(fn): i for i, fn in enumerate(task_fns)}
+        for fut in concurrent.futures.as_completed(futures):
+            results[futures[fut]] = fut.result()
+    except BaseException:
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    executor.shutdown(wait=True)
+    return results
 
 
 def run_groq_pipeline(
     *,
-    client: GroqClient,
+    client: GroqClient | None = None,
+    clients: list[GroqClient] | None = None,
+    pool=None,
+    deadline_s: float = DEFAULT_POOL_DEADLINE_S,
     packets_dir: Path,
     out_dir: Path,
     map_model: str = DEFAULT_MAP_MODEL,
@@ -259,7 +383,12 @@ def run_groq_pipeline(
     max_candidates: int = MAX_CANDIDATES,
     stream: bool = False,
 ) -> dict:
-    """Run Map -> Critic -> Reduce on Groq and emit merge-compatible artifacts."""
+    """Run Map -> Critic -> Reduce on Groq and emit merge-compatible artifacts.
+
+    Stage 1 and Stage 2 tasks run concurrently across the key pool (one
+    in-flight call per key); with a single key this is exactly the old
+    sequential behavior.
+    """
     packet_dirs = sorted(
         p.parent for p in packets_dir.rglob("packet.json")
         if (p.parent / "packet.md").exists()
@@ -271,15 +400,15 @@ def run_groq_pipeline(
     critic_system = critic_prompt_path.read_text(encoding="utf-8")
     reduce_system = reduce_prompt_path.read_text(encoding="utf-8")
     heads = head_contents or {}
+    pool = _resolve_pool(client, clients, pool, deadline_s)
+    max_workers = max(1, pool.size)
 
     shard_results_root = out_dir / "shard-results"
     critic_out_root = out_dir / "critic-out"
     shard_results_root.mkdir(parents=True, exist_ok=True)
     critic_out_root.mkdir(parents=True, exist_ok=True)
 
-    # Stage 1: Map each shard sequentially (pacing under 8K TPM / 10 RPM)
-    shard_records: list[dict] = []
-    for pdir in packet_dirs:
+    def _run_map(pdir: Path) -> dict:
         packet_md = (pdir / "packet.md").read_text(encoding="utf-8")
         packet = json.loads((pdir / "packet.json").read_text(encoding="utf-8"))
         shown = {p: {int(k): v for k, v in lines.items()} for p, lines in packet["shown_lines"].items()}
@@ -296,7 +425,7 @@ def run_groq_pipeline(
                 flush=True,
             )
         started = time.monotonic()
-        content, usage = client.chat_json(
+        content, usage, slot = pool.chat_json(
             model=map_model,
             system_prompt=review_system,
             user_prompt=packet_md,
@@ -356,6 +485,7 @@ def run_groq_pipeline(
             "prompt_tokens_est": int(usage.get("prompt_tokens") or prompt_tokens_est),
             "thinking": False,
             "ctx": 0,
+            "groq_slot": slot + 1,
             "accepted": len(validation.accepted),
             "dropped": len(validation.dropped),
             "stderr_tail": "",
@@ -365,23 +495,27 @@ def run_groq_pipeline(
         shard_dir = shard_results_root / f"shard-{shard_index}"
         shard_dir.mkdir(parents=True, exist_ok=True)
         (shard_dir / "spike-result.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
-        shard_records.append(record)
+        return record
 
-    # Stage 2: Adversarial Critic on critic_model (different family from Map)
+    # Stage 1: Map each shard (concurrently across pool keys).
+    shard_records = _run_indexed(
+        [lambda pdir=pdir: _run_map(pdir) for pdir in packet_dirs],
+        max_workers=min(max_workers, len(packet_dirs)),
+    )
+
+    # Stage 2: Adversarial Critic on critic_model (different family from Map).
     candidates = collect_candidates(shard_records, max_candidates=max_candidates)
     file_facts = collect_file_facts(shard_records)
-    kept: list[dict] = []
-    rejected: list[dict] = []
     critic_started = time.monotonic()
 
-    for idx, cand in enumerate(candidates):
+    def _run_critic(cand: dict) -> tuple[str, dict]:
         path = str(cand.get("path") or "")
         line = int(cand.get("line") or 0)
         hydrated = hydrate_candidate_context(path, line, head_contents=heads)
         prompt_text = _build_critic_prompt(critic_system, cand, hydrated)
         if stream:
-            print(f"[groq] Critic {idx + 1}/{len(candidates)} {path}:{line} model={critic_model}", flush=True)
-        content, _usage = client.chat_json(
+            print(f"[groq] Critic {path}:{line} model={critic_model}", flush=True)
+        content, _usage, _slot = pool.chat_json(
             model=critic_model,
             user_prompt=prompt_text,
             max_tokens=DEFAULT_CRITIC_MAX_TOKENS,
@@ -390,13 +524,12 @@ def run_groq_pipeline(
         try:
             verdict_obj = extract_json(content)
         except Exception:
-            rejected.append({
+            return "rejected", {
                 "path": path,
                 "line": line,
                 "reason": "CRITIC_BAD_JSON",
                 "rationale": "Critic output was not valid JSON.",
-            })
-            continue
+            }
 
         verdict = str(verdict_obj.get("verdict") or "").strip().upper()
         confidence = str(verdict_obj.get("confidence") or "").strip().lower()
@@ -404,16 +537,22 @@ def run_groq_pipeline(
         rationale = str(verdict_obj.get("rationale") or "").strip()
 
         if verdict == "KEEP" and confidence in ("high", "medium"):
-            kept.append({**cand, "critic_confidence": confidence, "critic_rationale": rationale})
-        else:
-            if reason_code not in VALID_REASONS:
-                reason_code = "LOW_CONFIDENCE" if verdict == "KEEP" else "UNPROVEN_CONTRADICTION"
-            rejected.append({
-                "path": path,
-                "line": line,
-                "reason": reason_code,
-                "rationale": rationale,
-            })
+            return "kept", {**cand, "critic_confidence": confidence, "critic_rationale": rationale}
+        if reason_code not in VALID_REASONS:
+            reason_code = "LOW_CONFIDENCE" if verdict == "KEEP" else "UNPROVEN_CONTRADICTION"
+        return "rejected", {
+            "path": path,
+            "line": line,
+            "reason": reason_code,
+            "rationale": rationale,
+        }
+
+    critic_results = _run_indexed(
+        [lambda cand=cand: _run_critic(cand) for cand in candidates],
+        max_workers=min(max_workers, len(candidates)) if candidates else 1,
+    )
+    kept = [payload for kind, payload in critic_results if kind == "kept"]
+    rejected = [payload for kind, payload in critic_results if kind == "rejected"]
     critic_s = round(time.monotonic() - critic_started, 1)
 
     # Stage 3: Reduce to 3 crisp bullets
@@ -440,7 +579,7 @@ def run_groq_pipeline(
         )
         r_started = time.monotonic()
         try:
-            content, _usage = client.chat_json(
+            content, _usage, _slot = pool.chat_json(
                 model=map_model,
                 user_prompt=reduce_prompt,
                 max_tokens=DEFAULT_REDUCE_MAX_TOKENS,
@@ -452,8 +591,6 @@ def run_groq_pipeline(
                 if (b := str(raw_b).strip().lstrip("- ").strip()) and b not in ("...", "…")
             ]
             reduced_summary = "\n".join(f"- {b}" for b in bullets[:3]) if bullets else _deterministic_reduce_fallback(file_facts)
-        except GroqFallbackError:
-            reduced_summary = _deterministic_reduce_fallback(file_facts)
         except Exception:
             reduced_summary = _deterministic_reduce_fallback(file_facts)
         reduce_s = round(time.monotonic() - r_started, 1)
@@ -466,6 +603,9 @@ def run_groq_pipeline(
         "rejected": rejected,
         "reduced_summary": reduced_summary,
         "latencies": {"critic": critic_s, "reduce": reduce_s},
+        "groq_keys_used": pool.keys_used(),
+        "groq_keys_total": pool.size,
+        "groq_pool": pool.stats(),
     }
     (critic_out_root / "critic-result.json").write_text(json.dumps(critic_payload, indent=2), encoding="utf-8")
 
@@ -479,10 +619,13 @@ def run_groq_pipeline(
         "reduce_s": reduce_s,
         "map_model": map_model,
         "critic_model": critic_model,
+        "groq_keys_used": pool.keys_used(),
+        "groq_keys_total": pool.size,
+        "groq_pool": pool.stats(),
     }
 
 
-def _write_gh_output(ok: bool, reason: str, map_model: str = "", critic_model: str = "") -> None:
+def _write_gh_output(ok: bool, reason: str, map_model: str = "", critic_model: str = "", keys_used: int = 0) -> None:
     gh_out = os.environ.get("GITHUB_OUTPUT")
     if not gh_out:
         return
@@ -493,6 +636,8 @@ def _write_gh_output(ok: bool, reason: str, map_model: str = "", critic_model: s
             fh.write(f"map_model={map_model}\n")
         if critic_model:
             fh.write(f"critic_model={critic_model}\n")
+        if keys_used:
+            fh.write(f"keys_used={keys_used}\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -508,23 +653,33 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--head-sha", default="")
     ap.add_argument("--max-candidates", type=int, default=MAX_CANDIDATES)
     ap.add_argument("--timeout-seconds", type=int, default=DEFAULT_TIMEOUT_S)
+    ap.add_argument("--deadline-seconds", type=float, default=DEFAULT_POOL_DEADLINE_S,
+                    help="Overall pool deadline; on expiry the lane falls back to AVX-512.")
     ap.add_argument("--stream", action="store_true")
     args = ap.parse_args(argv)
 
-    api_key = os.environ.get("GROQ_API_KEY") or ""
-    if not api_key.strip():
-        print("[groq] GROQ_API_KEY not set — falling back to AVX-512.", flush=True)
+    api_keys = collect_api_keys()
+    if not api_keys:
+        print("[groq] no GROQ_API_KEY(S) set — falling back to AVX-512.", flush=True)
         _write_gh_output(False, "NO_GROQ_KEY", args.map_model, args.critic_model)
         return 0
+
+    from .groq_pool import KeyPool
 
     head_contents: dict[str, str] = {}
     if args.head_contents_json and Path(args.head_contents_json).exists():
         head_contents = json.loads(Path(args.head_contents_json).read_text(encoding="utf-8"))
 
     try:
-        client = GroqClient(api_key, timeout_s=args.timeout_seconds, stream=args.stream)
+        clients = [
+            GroqClient(key, timeout_s=args.timeout_seconds, stream=args.stream)
+            for key in api_keys
+        ]
+        pool = KeyPool(clients, deadline_s=args.deadline_seconds)
+        if args.stream:
+            print(f"[groq] pool: {pool.size} key(s), deadline {args.deadline_seconds:.0f}s", flush=True)
         summary = run_groq_pipeline(
-            client=client,
+            pool=pool,
             packets_dir=Path(args.packets_dir),
             out_dir=Path(args.out_dir),
             map_model=args.map_model,
@@ -540,10 +695,11 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"[groq] OK shards={summary['shards']} screened={summary['screened']} "
             f"kept={summary['kept']} rejected={summary['rejected']} "
-            f"critic_s={summary['critic_s']} reduce_s={summary['reduce_s']}",
+            f"critic_s={summary['critic_s']} reduce_s={summary['reduce_s']} "
+            f"keys_used={summary['groq_keys_used']}/{summary['groq_keys_total']}",
             flush=True,
         )
-        _write_gh_output(True, "OK", args.map_model, args.critic_model)
+        _write_gh_output(True, "OK", args.map_model, args.critic_model, keys_used=summary["groq_keys_used"])
         return 0
     except GroqFallbackError as exc:
         print(f"[groq] FALLBACK {exc.reason}: {exc.detail} — handing off to AVX-512.", flush=True)

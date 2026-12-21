@@ -27,7 +27,13 @@ Streamify PR Event (workflow_dispatch pinned to v1.4.0)
 ### Optional Groq Fast Lane (single secret)
 
 Configure in **Settings -> Secrets and variables -> Actions**:
-- Secret: `GROQ_API_KEY` (single account; if unset, `429`, or error, falls back cleanly to AVX-512)
+- Secrets: `GROQ_API_KEY` (slot 1) plus optional `GROQ_API_KEY_2`…`GROQ_API_KEY_6`.
+  All set keys form one pool (`analyzer/groq_pool.py`): Map shards and Critic
+  candidates run in parallel across keys, tasks reroute when a key rate-limits
+  or exhausts its daily quota, and a 150s pool deadline falls back cleanly to
+  AVX-512. With only slot 1 set, behavior is the original single-key lane.
+  Push local keys from `.groq-keys.env` (gitignored) with
+  `scripts/set-groq-secrets.sh`.
 - Optional variable: `GROQ_MAP_MODEL` (default: `qwen/qwen3.8-27b` for Map + Reduce)
 - Optional variable: `GROQ_CRITIC_MODEL` (default: `openai/gpt-oss-120b` for Stage 2 Critic)
 
@@ -89,7 +95,7 @@ analyzer/
 config/model.lock.json
 prompts/           # review-system.md, critic-system.md, reduce-system.md
 evals/             # golden eval suite (run_eval.py + cases/*.json)
-tests/             # unit test suite (60 tests)
+tests/             # unit test suite (77 tests)
 .github/workflows/
   cache-warm.yml   # sole cache writer (role=map|critic, portable AVX-512 VNNI+BF16)
   pr-analysis.yml  # production 4-job pipeline (plan -> analyze -> critic -> merge)

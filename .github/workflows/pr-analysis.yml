@@ -143,8 +143,14 @@ jobs:
         id: key
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_API_KEY_1: ${{ secrets.GROQ_API_KEY_1 }}
+          GROQ_API_KEY_2: ${{ secrets.GROQ_API_KEY_2 }}
+          GROQ_API_KEY_3: ${{ secrets.GROQ_API_KEY_3 }}
+          GROQ_API_KEY_4: ${{ secrets.GROQ_API_KEY_4 }}
+          GROQ_API_KEY_5: ${{ secrets.GROQ_API_KEY_5 }}
+          GROQ_API_KEY_6: ${{ secrets.GROQ_API_KEY_6 }}
         run: |
-          if [ -n "${GROQ_API_KEY:-}" ]; then
+          if [ -n "${GROQ_API_KEY:-}${GROQ_API_KEY_1:-}${GROQ_API_KEY_2:-}${GROQ_API_KEY_3:-}${GROQ_API_KEY_4:-}${GROQ_API_KEY_5:-}${GROQ_API_KEY_6:-}" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
             echo "GROQ_API_KEY detected — running Groq fast lane."
           else
@@ -198,6 +204,12 @@ jobs:
         if: steps.key.outputs.present == 'true'
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_API_KEY_1: ${{ secrets.GROQ_API_KEY_1 }}
+          GROQ_API_KEY_2: ${{ secrets.GROQ_API_KEY_2 }}
+          GROQ_API_KEY_3: ${{ secrets.GROQ_API_KEY_3 }}
+          GROQ_API_KEY_4: ${{ secrets.GROQ_API_KEY_4 }}
+          GROQ_API_KEY_5: ${{ secrets.GROQ_API_KEY_5 }}
+          GROQ_API_KEY_6: ${{ secrets.GROQ_API_KEY_6 }}
           GROQ_MAP_MODEL: ${{ vars.GROQ_MAP_MODEL }}
           GROQ_CRITIC_MODEL: ${{ vars.GROQ_CRITIC_MODEL }}
         run: >-

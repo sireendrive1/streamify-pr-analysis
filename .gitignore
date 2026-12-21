@@ -9,3 +9,4 @@ models/
 .cache-llama-src/
 .cache-llama-build/
 .env
+.groq-keys.env
