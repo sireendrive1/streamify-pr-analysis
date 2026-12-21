@@ -13,15 +13,34 @@ from pathlib import Path
 
 from .render import render_comment
 
-SEVERITY_ORDER = {"blocker": 0, "major": 1, "minor": 2}
+SEVERITY_ORDER = {"blocker": 0, "major": 1}
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
+MAX_FALLBACK_FACT_BULLETS = 5
+
+
+def _dedupe_preserve(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        s = str(item or "").strip()
+        if not s:
+            continue
+        key = s.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(s)
+    return out
 
 
 def merge_shard_records(records: list[dict], *, head_sha: str = "",
                         planned_shards: int = 0,
                         total_files: int = 0,
                         dropped_files: list[str] | None = None,
-                        fallback_status: str = "") -> tuple[dict, str]:
+                        fallback_status: str = "",
+                        reduced_summary: str = "",
+                        critic_rejected: list[dict] | None = None,
+                        stage_latencies: dict | None = None) -> tuple[dict, str]:
     """Merge 0..N shard records into one (merged_record, comment_markdown)."""
     if fallback_status and not records:
         comment = render_comment({}, model_label="analyzer", head_sha=head_sha,
@@ -55,21 +74,34 @@ def merge_shard_records(records: list[dict], *, head_sha: str = "",
          if (r.get("result") or {}).get("risk") == best_risk and (r.get("result") or {}).get("risk_rationale")),
         "",
     )
-    summaries = [
-        str((r.get("result") or {}).get("summary") or "").strip()
-        for r in sorted(ok_records, key=lambda x: int(x.get("shard_index", 0)))
-        if str((r.get("result") or {}).get("summary") or "").strip()
-    ]
-    if len(summaries) == 1:
-        merged_summary = summaries[0]
+    sorted_ok = sorted(ok_records, key=lambda x: int(x.get("shard_index", 0)))
+    file_facts: list[str] = []
+    for r in sorted_ok:
+        raw_facts = r.get("file_facts") or (r.get("result") or {}).get("file_facts") or []
+        file_facts.extend(str(x).strip() for x in raw_facts if str(x).strip())
+    file_facts = _dedupe_preserve(file_facts)
+
+    if reduced_summary.strip():
+        merged_summary = reduced_summary.strip()
+    elif file_facts:
+        bullets = [f"- {fact}" for fact in file_facts[:MAX_FALLBACK_FACT_BULLETS]]
+        extra = len(file_facts) - MAX_FALLBACK_FACT_BULLETS
+        if extra > 0:
+            bullets.append(f"- _…and {extra} more file change(s)_")
+        merged_summary = "\n".join(bullets)
     else:
-        merged_summary = " ".join(f"[Shard {i + 1}] {s}" for i, s in enumerate(summaries))
+        summaries = _dedupe_preserve([
+            str((r.get("result") or {}).get("summary") or "").strip()
+            for r in sorted_ok
+        ])
+        merged_summary = "\n".join(f"- {s}" for s in summaries[:MAX_FALLBACK_FACT_BULLETS])
 
     seen_keys: set[tuple] = set()
     merged_findings: list[dict] = []
-    for r in sorted(ok_records, key=lambda x: int(x.get("shard_index", 0))):
+    for r in sorted_ok:
         for f in (r.get("accepted_findings") or []):
-            key = (str(f.get("path") or ""), int(f.get("line") or 0), str(f.get("category") or ""))
+            bug_class = str(f.get("bug_class") or f.get("category") or "")
+            key = (str(f.get("path") or ""), int(f.get("line") or 0), bug_class)
             if key in seen_keys:
                 continue
             seen_keys.add(key)
@@ -113,6 +145,27 @@ def merge_shard_records(records: list[dict], *, head_sha: str = "",
     else:
         model_label = first_model
 
+    latencies: dict = {}
+    map_elapsed = [float(r.get("elapsed_s") or 0.0) for r in ok_records if r.get("elapsed_s") is not None]
+    if map_elapsed:
+        latencies["map"] = round(max(map_elapsed), 1)
+    if stage_latencies:
+        latencies.update(stage_latencies)
+    dropped_reasons: list[dict] = []
+    for r in sorted_ok:
+        dropped_reasons.extend(r.get("dropped_reasons") or [])
+    if critic_rejected:
+        dropped_reasons.extend(critic_rejected)
+    candidates_screened = len(merged_findings) + total_dropped_ungrounded + len(critic_rejected or [])
+    audit = {
+        "total_files": computed_total,
+        "reviewed_files": len(reviewed_set),
+        "candidates_screened": candidates_screened,
+        "candidates_kept": len(merged_findings),
+        "latencies": latencies,
+        "rejected": dropped_reasons,
+    }
+
     merged_result = {
         "summary": merged_summary,
         "risk": best_risk,
@@ -128,18 +181,21 @@ def merge_shard_records(records: list[dict], *, head_sha: str = "",
         total_files=computed_total,
         reviewed_files=len(reviewed_set),
         prompt_tokens=total_prompt_tok,
+        audit=audit,
     )
     record = {
         "status": "OK",
         "risk": best_risk,
         "accepted": len(merged_findings),
         "dropped": total_dropped_ungrounded,
+        "file_facts": file_facts,
         "reviewed_files": sorted(reviewed_set),
         "elided_files": sorted(elided_set),
         "total_files": computed_total,
         "prompt_tokens_est": total_prompt_tok,
         "shards_completed": len(ok_records),
         "shards_planned": shard_count_actual,
+        "audit": audit,
         "findings": merged_findings,
     }
     return record, comment

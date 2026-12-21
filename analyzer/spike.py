@@ -33,30 +33,36 @@ DEFAULT_THINKING_BUDGET = 180
 REVIEW_JSON_SCHEMA: dict = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["summary", "risk", "risk_rationale", "findings"],
+    "required": ["file_facts", "risk", "risk_rationale", "candidates"],
     "properties": {
-        "summary": {"type": "string"},
+        "file_facts": {"type": "array", "items": {"type": "string"}},
         "risk": {"type": "string", "enum": ["low", "medium", "high"]},
         "risk_rationale": {"type": "string"},
-        "findings": {
+        "candidates": {
             "type": "array",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
                 "required": [
-                    "trace", "severity", "category", "path",
-                    "line", "evidence_quote", "issue", "suggestion",
+                    "severity", "bug_class", "path", "line",
+                    "evidence_quote", "trigger_sequence",
+                    "fix_safety_check", "issue", "suggestion",
                 ],
                 "properties": {
-                    "trace": {"type": "string"},
-                    "severity": {"type": "string", "enum": ["blocker", "major", "minor"]},
-                    "category": {
+                    "severity": {"type": "string", "enum": ["blocker", "major"]},
+                    "bug_class": {
                         "type": "string",
-                        "enum": ["bug", "concurrency", "lifecycle", "invariant", "security", "migration"],
+                        "enum": [
+                            "race_condition", "lifecycle_leak", "null_crash",
+                            "state_corruption", "contract_mismatch",
+                            "resource_leak", "security",
+                        ],
                     },
                     "path": {"type": "string"},
                     "line": {"type": "integer"},
                     "evidence_quote": {"type": "string"},
+                    "trigger_sequence": {"type": "string"},
+                    "fix_safety_check": {"type": "string"},
                     "issue": {"type": "string"},
                     "suggestion": {"type": "string"},
                 },
@@ -152,7 +158,7 @@ def extract_json(text: str) -> dict:
             idx = text.find("{", idx + 1)
             continue
         if isinstance(obj, dict):
-            if "summary" in obj or "findings" in obj:
+            if "candidates" in obj or "file_facts" in obj or "summary" in obj or "findings" in obj:
                 return obj
             fallback = fallback or obj
         idx = text.find("{", idx + 1)
@@ -304,10 +310,13 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
     (out_dir / "llama-stdout.txt").write_text(stdout_text[-20000:], encoding="utf-8")
     elapsed = time.monotonic() - started
 
-    validation = validate_findings(result.get("findings"), shown)
+    raw_candidates = result.get("candidates") if "candidates" in result else result.get("findings")
+    file_facts = [str(x).strip() for x in (result.get("file_facts") or []) if str(x).strip()]
+    validation = validate_findings(raw_candidates, shown)
     model_label = f"{Path(model).name} ({quant})"
+    summary_text = result.get("summary") or "\n".join(f"- {ff}" for ff in file_facts[:5])
     comment = render_comment(
-        {**result, "findings": validation.accepted},
+        {**result, "summary": summary_text, "findings": validation.accepted},
         dropped_count=len(validation.dropped),
         model_label=model_label,
         head_sha=head_sha,
@@ -324,7 +333,14 @@ def run_spike(*, llama_cli: str, model: str, packet_md: Path, packet_json: Path,
         "reviewed_files": sorted(shown.keys()),
         "elided_files": elided_files,
         "total_files": total_files,
+        "file_facts": file_facts,
         "accepted_findings": validation.accepted,
+        "dropped_reasons": [
+            {"path": (d["finding"] or {}).get("path", "") if isinstance(d.get("finding"), dict) else "",
+             "line": (d["finding"] or {}).get("line", 0) if isinstance(d.get("finding"), dict) else 0,
+             "reason": d.get("reason", "")}
+            for d in validation.dropped
+        ],
         "prompt_tokens_est": prompt_tokens, "thinking": thinking, "ctx": ctx,
         "accepted": len(validation.accepted), "dropped": len(validation.dropped),
         "stderr_tail": stderr_text[-2000:],

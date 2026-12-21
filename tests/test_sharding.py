@@ -69,11 +69,12 @@ class TestSharding(unittest.TestCase):
                 "total_files": 5,
                 "prompt_tokens_est": 3900,
                 "dropped": 1,
-                "result": {"summary": "Second shard ok.", "risk": "high", "risk_rationale": "Race in B.kt"},
+                "file_facts": ["b/B.kt: updates mutex guard", "c/C.kt: adds cache helper"],
+                "result": {"risk": "high", "risk_rationale": "Race in B.kt"},
                 "accepted_findings": [
-                    {"severity": "minor", "category": "bug", "path": "c/C.kt", "line": 12,
-                     "issue": "Minor issue", "suggestion": "Fix minor"},
-                    {"severity": "blocker", "category": "concurrency", "path": "b/B.kt", "line": 44,
+                    {"severity": "major", "bug_class": "null_crash", "path": "c/C.kt", "line": 12,
+                     "issue": "Null deref", "suggestion": "Guard null"},
+                    {"severity": "blocker", "bug_class": "race_condition", "path": "b/B.kt", "line": 44,
                      "issue": "Data race", "suggestion": "Add mutex"},
                 ],
             },
@@ -88,11 +89,12 @@ class TestSharding(unittest.TestCase):
                 "total_files": 5,
                 "prompt_tokens_est": 4100,
                 "dropped": 0,
-                "result": {"summary": "First shard ok.", "risk": "low", "risk_rationale": "Clean"},
+                "file_facts": ["a/A.kt: registers listener", "b/B.kt: updates mutex guard"],
+                "result": {"risk": "low", "risk_rationale": "Clean"},
                 "accepted_findings": [
-                    {"severity": "blocker", "category": "concurrency", "path": "b/B.kt", "line": 44,
+                    {"severity": "blocker", "bug_class": "race_condition", "path": "b/B.kt", "line": 44,
                      "issue": "Duplicate race", "suggestion": "Add mutex"},
-                    {"severity": "major", "category": "lifecycle", "path": "a/A.kt", "line": 7,
+                    {"severity": "major", "bug_class": "lifecycle_leak", "path": "a/A.kt", "line": 7,
                      "issue": "Leak", "suggestion": "Cancel scope"},
                 ],
             },
@@ -105,13 +107,17 @@ class TestSharding(unittest.TestCase):
         self.assertEqual(merged["risk"], "high")
         self.assertEqual(merged["accepted"], 3)
         self.assertEqual(merged["dropped"], 1)
-        self.assertEqual([f["severity"] for f in merged["findings"]], ["blocker", "major", "minor"])
+        self.assertEqual([f["severity"] for f in merged["findings"]], ["blocker", "major", "major"])
         self.assertEqual(merged["reviewed_files"], ["a/A.kt", "b/B.kt", "c/C.kt"])
         self.assertEqual(merged["elided_files"], ["assets/icon.png", "d/D.kt"])
         self.assertEqual(merged["prompt_tokens_est"], 8000)
+        self.assertNotIn("[Shard 1]", comment)
+        self.assertNotIn("[Shard 2]", comment)
+        self.assertEqual(comment.count("b/B.kt: updates mutex guard"), 1)
         self.assertIn("2/2 shards", comment)
         self.assertIn("reviewed `3/5` files", comment)
         self.assertIn("assets/icon.png", comment)
+        self.assertIn("<details><summary>Audit</summary>", comment)
 
     def test_merge_fallback_when_no_shards(self):
         merged, comment = merge_shard_records([], head_sha="abc", fallback_status="NO_AVX512_RUNNER")

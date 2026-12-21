@@ -86,10 +86,13 @@ class Phase02Test(unittest.TestCase):
             root = Path(td)
             fake = root / "llama-cli"
             fake.write_text("#!/bin/sh\nprintf '%s' "
-                            "'{\"summary\":\"s\",\"risk\":\"low\",\"risk_rationale\":\"r\","
-                            "\"findings\":[{\"severity\":\"major\",\"category\":\"concurrency\","
+                            "'{\"file_facts\":[\"core/player/Player.kt: adds lock\"],\"risk\":\"low\",\"risk_rationale\":\"r\","
+                            "\"candidates\":[{\"severity\":\"major\",\"bug_class\":\"race_condition\","
                             "\"path\":\"core/player/Player.kt\",\"line\":43,"
-                            "\"evidence_quote\":\"synchronized(lock)\",\"issue\":\"x\",\"suggestion\":\"y\"}]}'\n")
+                            "\"evidence_quote\":\"synchronized(lock)\","
+                            "\"trigger_sequence\":\"T1 -> T2 -> race\","
+                            "\"fix_safety_check\":\"final lock avoids replacement\","
+                            "\"issue\":\"x\",\"suggestion\":\"y\"}]}'\n")
             fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
             packet_md = root / "packet.md"
             packet_md.write_text("FILE: core/player/Player.kt\nL0043 +synchronized(lock) {\n")
