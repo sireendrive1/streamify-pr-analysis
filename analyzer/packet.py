@@ -11,7 +11,9 @@ import re
 import secrets
 from dataclasses import dataclass, field
 
+from .context import build_pr_contract_header, cluster_coupled_files
 from .fetcher import ChangedFile
+from .static_checks import run_static_checks
 
 DROP_SUFFIXES = (".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".zip", ".jar", ".so", ".dylib", ".dll")
 DROP_NAMES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "gradlew", "gradlew.bat", "CHANGELOG.md"}
@@ -67,6 +69,13 @@ def file_priority(cf: ChangedFile) -> int:
 DEFAULT_MAX_SHARDS = 6
 SHARD_SINGLE_THRESHOLD = 3500
 SHARD_TARGET_TOKENS = 3800
+ZEN5_BUDGET_TOKENS = 4500
+STD_BUDGET_TOKENS = 3000
+
+
+def budget_for_tier(tier: str) -> int:
+    """Return hardware-weighted token budget for the elected CPU tier."""
+    return ZEN5_BUDGET_TOKENS if str(tier or "").strip().lower() == "zen5" else STD_BUDGET_TOKENS
 
 
 def _file_est_tokens(cf: ChangedFile) -> int:
@@ -105,13 +114,14 @@ def _dir_group(path: str) -> str:
 
 
 def partition_files(files: list[ChangedFile], shard_count: int, *,
-                    max_shards: int = DEFAULT_MAX_SHARDS) -> list[list[str]]:
+                    max_shards: int = DEFAULT_MAX_SHARDS,
+                    contents: dict[str, str] | None = None) -> list[list[str]]:
     """Deterministically partition file paths across disjoint shards.
 
     Each viable file is assigned to AT MOST ONE shard so VALID_LINES never
-    overlap. Related files in the same directory/module are grouped when
-    their combined size fits cleanly; otherwise Longest-Processing-Time
-    (LPT) places the largest remaining group into the lightest shard.
+    overlap. Import/symbol-coupled clusters are kept together (largest
+    coupled cluster placed first so Shard 0 carries core types + bridges);
+    uncoupled files fall back to directory grouping and LPT balancing.
     Dropped (priority 9) files are omitted from shards (reported as elided).
     """
     k = max(1, min(max_shards, shard_count))
@@ -119,18 +129,33 @@ def partition_files(files: list[ChangedFile], shard_count: int, *,
     if k == 1:
         return [[cf.path for cf in viable]]
 
-    # Group viable files by directory prefix so related code stays together.
+    units: list[tuple[int, int, str, list[str]]] = []
+    coupled_components = cluster_coupled_files(viable, contents=contents)
+    multi_file_clusters = [comp for comp in coupled_components if len(comp) > 1]
+    singletons = [comp[0] for comp in coupled_components if len(comp) == 1]
+
+    # Pin strongly coupled multi-file components together when they fit within
+    # the Zen 5 shard ceiling; otherwise split into individual files for LPT.
+    for comp in multi_file_clusters:
+        comp_sorted = sorted(comp, key=lambda c: (file_priority(c), -c.churn, c.path))
+        c_tok = sum(_file_est_tokens(c) for c in comp_sorted)
+        best_prio = min(file_priority(c) for c in comp_sorted)
+        if c_tok <= ZEN5_BUDGET_TOKENS:
+            # Negative priority boost (-1) ensures the core coupled cluster lands in Shard 0.
+            units.append((-1, -c_tok, comp_sorted[0].path, [c.path for c in comp_sorted]))
+        else:
+            for c in comp_sorted:
+                units.append((file_priority(c), -_file_est_tokens(c), c.path, [c.path]))
+
+    # Group remaining uncoupled files by directory prefix.
     groups: dict[str, list[ChangedFile]] = {}
-    for cf in viable:
+    for cf in singletons:
         groups.setdefault(_dir_group(cf.path), []).append(cf)
 
-    units: list[tuple[int, int, str, list[str]]] = []
     for gname, gfiles in groups.items():
         gfiles_sorted = sorted(gfiles, key=lambda c: (file_priority(c), -c.churn, c.path))
         g_tok = sum(_file_est_tokens(c) for c in gfiles_sorted)
         best_prio = min(file_priority(c) for c in gfiles_sorted)
-        # If one directory group alone exceeds ~1 shard target, break it into
-        # individual files so LPT can balance them across shards without overlap.
         if len(gfiles_sorted) > 1 and g_tok > SHARD_TARGET_TOKENS:
             for c in gfiles_sorted:
                 units.append((file_priority(c), -_file_est_tokens(c), c.path, [c.path]))
@@ -140,22 +165,27 @@ def partition_files(files: list[ChangedFile], shard_count: int, *,
     units.sort()
     bins: list[list[str]] = [[] for _ in range(k)]
     loads: list[int] = [0] * k
-    for _prio, neg_tok, _label, paths in units:
+    for prio, neg_tok, _label, paths in units:
         cost = -neg_tok
-        # Pick the lightest shard; tie-break by lowest shard index.
-        idx = min(range(k), key=lambda i: (loads[i], i))
+        # Core coupled cluster always claims Shard 0 (pinned to Zen 5 winner).
+        if prio == -1 and not bins[0]:
+            idx = 0
+        else:
+            idx = min(range(k), key=lambda i: (loads[i], i))
         bins[idx].extend(paths)
         loads[idx] += cost
-    # Drop completely empty trailing bins only if caller asked for more shards than files.
     return [b for b in bins if b] or [[]]
 
 
-def build_shard_plan(files: list[ChangedFile], *, max_shards: int = DEFAULT_MAX_SHARDS) -> dict:
+def build_shard_plan(files: list[ChangedFile], *, max_shards: int = DEFAULT_MAX_SHARDS,
+                     title: str = "", head_contents: dict[str, str] | None = None) -> dict:
     """Build a JSON-serializable shard plan shared by all winning runners."""
     k = choose_shard_count(files, max_shards=max_shards)
-    assignments = partition_files(files, k, max_shards=max_shards)
+    assignments = partition_files(files, k, max_shards=max_shards, contents=head_contents)
     dropped = sorted(cf.path for cf in files if file_priority(cf) == 9)
     total_tok = sum(_file_est_tokens(cf) for cf in files if file_priority(cf) < 9)
+    pr_contract_header = build_pr_contract_header(title, files, head_contents=head_contents)
+    static_findings = run_static_checks(files, head_contents=head_contents)
     return {
         "shard_count": len(assignments),
         "max_shards": max_shards,
@@ -163,6 +193,9 @@ def build_shard_plan(files: list[ChangedFile], *, max_shards: int = DEFAULT_MAX_
         "viable_tokens_est": total_tok,
         "assignments": assignments,
         "dropped_files": dropped,
+        "pr_contract_header": pr_contract_header,
+        "static_findings": static_findings,
+        "tier_budgets": {"zen5": ZEN5_BUDGET_TOKENS, "std": STD_BUDGET_TOKENS},
     }
 
 
@@ -222,6 +255,7 @@ def build_packet(
     signals: dict,
     system_docs: dict[str, str] | None = None,
     base_contents: dict[str, str] | None = None,
+    pr_contract_header: str = "",
     config: PacketConfig | None = None,
 ) -> Packet:
     cfg = config or PacketConfig()
@@ -229,8 +263,11 @@ def build_packet(
     base_contents = base_contents or {}
     nonce = secrets.token_hex(4)
 
-    # Tier 1: deterministic signals + extracted Sxx invariants
-    tier1_parts = [f"signals: {signals}"]
+    # Tier 1: PR Contract Header + deterministic signals + extracted Sxx invariants
+    tier1_parts: list[str] = []
+    if pr_contract_header.strip():
+        tier1_parts.append(f"[PR Contract Header]\n{pr_contract_header.strip()}")
+    tier1_parts.append(f"signals: {signals}")
     for sid in sorted(system_docs):
         inv = extract_invariants(system_docs[sid])
         if inv:
